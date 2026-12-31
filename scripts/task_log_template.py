@@ -6,6 +6,7 @@ the 3-digit project ID (e.g. '003'). No background server or model calls needed.
 import argparse
 from contextlib import contextmanager
 from datetime import datetime
+import hashlib
 import json
 import math
 import os
@@ -315,7 +316,11 @@ def probe(folder: Path):
 def render(folder: Path, rows):
     if not rows:
         raise HandoffError("EMPTY_LOG", "没有可生成的任务记录")
-    current = next((e["job"] for e in reversed(rows) if e["stage"] == "requested"), None)
+    open_jobs = open_jobs_from(rows)
+    if open_jobs:
+        current = open_jobs[0]["job"]
+    else:
+        current = next((e["job"] for e in reversed(rows) if e["stage"] == "requested"), None)
     if current is None:
         raise HandoffError("LOG_CORRUPTED", "日志缺少 requested 起始记录")
     task = [e for e in rows if e["job"] == current]
@@ -384,6 +389,7 @@ def record(folder: Path, job: str, stage: str, text: str, *, project: str, archi
                 open_jobs=open_jobs,
             )
         archived_rel = None
+        archived_path = None
         if stage == "requested" and archive_task:
             src_task = folder.parents[1] / "tmp" / "current_task.md"
             if not src_task.is_file():
@@ -408,6 +414,7 @@ def record(folder: Path, job: str, stage: str, text: str, *, project: str, archi
             except Exception:
                 dst_task.unlink(missing_ok=True)
                 raise
+            archived_path = dst_task
             archived_rel = f"archive/{archive_name}"
         resolved_root = None
         if stage == "requested":
@@ -423,10 +430,15 @@ def record(folder: Path, job: str, stage: str, text: str, *, project: str, archi
             **({"root_job": resolved_root} if resolved_root and resolved_root != _base_job_id(job) else {}),
             **({"task_archive": archived_rel} if archived_rel else {}),
         )
-        with (folder / "progress.jsonl").open("ab") as f:
-            f.write((json.dumps(e, ensure_ascii=False) + "\n").encode("utf-8"))
-            f.flush()
-            os.fsync(f.fileno())
+        try:
+            with (folder / "progress.jsonl").open("ab") as f:
+                f.write((json.dumps(e, ensure_ascii=False) + "\n").encode("utf-8"))
+                f.flush()
+                os.fsync(f.fileno())
+        except Exception:
+            if archived_path is not None:
+                archived_path.unlink(missing_ok=True)
+            raise
         try:
             render(folder, rows + [e])
         except OSError:
@@ -454,11 +466,24 @@ def _base_job_id(job: str) -> str:
     return FIX_SUFFIX_RE.sub("", job)
 
 
-def _make_rework_job_id(root_job: str, attempt_num: int) -> str:
+def _make_rework_job_id(root_job: str, attempt_num: int, used_jobs: set[str] | None = None) -> str:
     suffix = f"-FIX{attempt_num}"
     max_root_len = 64 - len(suffix)
     trimmed = root_job[:max_root_len].rstrip("-_") or root_job[:max_root_len]
-    return f"{trimmed}{suffix}"
+    cand = f"{trimmed}{suffix}"
+    if used_jobs and cand in used_jobs:
+        tag = hashlib.sha1(root_job.encode("utf-8")).hexdigest()[:6]
+        hashed_suffix = f"-{tag}{suffix}"
+        max_h_len = 64 - len(hashed_suffix)
+        trimmed_h = root_job[:max_h_len].rstrip("-_") or root_job[:max_h_len]
+        cand = f"{trimmed_h}{hashed_suffix}"
+    return cand
+
+
+def _rework_candidates(root_job: str, attempt_num: int) -> tuple[str, str]:
+    plain = _make_rework_job_id(root_job, attempt_num)
+    hashed = _make_rework_job_id(root_job, attempt_num, used_jobs={plain})
+    return plain, hashed
 
 
 def _job_roots_from(rows) -> dict[str, str]:
@@ -478,9 +503,9 @@ def _resolve_root_for_new_job(job: str, rows) -> str:
     for e in reversed(rows):
         if e["stage"] in ("changes", "failed"):
             cand_root = roots.get(e["job"], _base_job_id(e["job"]))
-            if any(_make_rework_job_id(cand_root, k) == job for k in range(1, 32)):
+            if cand_root == base or any(job in _rework_candidates(cand_root, k) for k in range(1, 32)):
                 return cand_root
-    return base
+    return job
 
 
 def resume(folder: Path, project: str):
@@ -564,7 +589,9 @@ def resume(folder: Path, project: str):
         folder=str(folder),
     )
     if stage == "changes" and auto_rework_allowed:
-        payload["suggested_rework_job"] = _make_rework_job_id(root_job, rework_attempts + 1)
+        payload["suggested_rework_job"] = _make_rework_job_id(
+            root_job, rework_attempts + 1, used_jobs=set(latest_by_job.keys())
+        )
     return with_meta(payload)
 
 

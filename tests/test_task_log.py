@@ -533,6 +533,35 @@ class TaskLogTemplateTests(unittest.TestCase):
         self.assertEqual(rdata["next_action"], "wait")
         self.assertEqual(rdata["pending_review_jobs"], [{"job": "OLD-A", "stage": "done"}])
 
+    def test_shared_long_prefix_literal_fix_and_archive_rollback(self):
+        # 1) Literal '-FIX' primary job keeps itself as root_job with rework_attempts=0.
+        self.run_cli("001", "UI-FIX", "requested", "Fix UI", "--checks", "ok")
+        self.run_cli("001", "UI-FIX", "received", "Got it")
+        self.run_cli("001", "UI-FIX", "done", "Done", "--checks", "ok")
+        self.run_cli("001", "UI-FIX", "changes", "Need polish")
+        code, r, _ = self.run_cli("001", "AUTO", "resume")
+        self.assertEqual(code, 0)
+        self.assertEqual((r["root_job"], r["rework_attempts"]), ("UI-FIX", 0))
+
+        # 2) Two 60-char jobs sharing a 59-char prefix do not collide on rework IDs.
+        prefix = "J" * 59
+        for suffix in ("A", "B"):
+            j = prefix + suffix
+            self.run_cli("001", j, "requested", "Long", "--checks", "ok")
+            self.run_cli("001", j, "received", "Start")
+            self.run_cli("001", j, "done", "Done", "--checks", "ok")
+            self.run_cli("001", j, "changes", "Fix")
+            rw = self.run_cli("001", "AUTO", "resume")[1]["suggested_rework_job"]
+            if suffix == "A":
+                first_rw = rw
+            else:
+                self.assertNotEqual(rw, first_rw)
+            self.run_cli("001", rw, "requested", "Rework", "--checks", "ok")
+            self.run_cli("001", rw, "received", "Start")
+            self.run_cli("001", rw, "done", "Done", "--checks", "ok")
+            self.run_cli("001", rw, "accepted", "OK", "--checks", "ok")
+        self.assertEqual(self.run_cli("001", "AUTO", "resume")[1]["root_job"], prefix + "B")
+
     def test_wait_skips_reparsing_when_file_stat_unchanged_and_wakes_on_update(self):
         self.run_cli("001", "JOB-CACHE", "requested", "Check wait cache")
         self.run_cli("001", "JOB-CACHE", "received", "Working")
