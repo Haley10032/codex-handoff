@@ -17,7 +17,7 @@ import sys
 import tempfile
 import time
 
-SCRIPT_VERSION = "1.3.2"
+SCRIPT_VERSION = "1.3.3"
 PROTOCOL_VERSION = 1
 MAX_REWORK_ATTEMPTS = 2
 
@@ -214,7 +214,7 @@ def events(folder: Path, project: str | None = None):
                 job=job,
                 file=str(file),
             )
-        for opt_field in ("files", "checks", "risks"):
+        for opt_field in ("files", "checks", "risks", "root_job", "task_archive"):
             if opt_field in row and row[opt_field] is not None and not isinstance(row[opt_field], str):
                 raise HandoffError(
                     "LOG_CORRUPTED",
@@ -280,7 +280,9 @@ def pending_review_jobs_from(rows) -> list[dict]:
 
 def open_jobs_from(rows) -> list[dict]:
     latest = {e["job"]: e["stage"] for e in rows}
-    return [{"job": job, "stage": stage} for job, stage in latest.items() if stage in OPEN]
+    active = [{"job": job, "stage": stage} for job, stage in latest.items() if stage in ACTIVE]
+    pending = [{"job": job, "stage": stage} for job, stage in latest.items() if stage == "done"]
+    return active + pending
 
 
 def probe(folder: Path):
@@ -384,15 +386,32 @@ def record(folder: Path, job: str, stage: str, text: str, *, project: str, archi
         archived_rel = None
         if stage == "requested" and archive_task:
             src_task = folder.parents[1] / "tmp" / "current_task.md"
-            if src_task.is_file():
-                checked_path(src_task)
-                arch_dir = folder / "archive"
-                checked_path(arch_dir)
-                arch_dir.mkdir(exist_ok=True)
-                dst_task = arch_dir / f"{job}.md"
-                checked_path(dst_task)
-                shutil.copyfile(src_task, dst_task)
-                archived_rel = f"archive/{job}.md"
+            if not src_task.is_file():
+                raise HandoffError(
+                    "TASK_FILE_NOT_FOUND",
+                    f"已启用 --archive-task，但未找到任务书：{src_task}",
+                    file=str(src_task),
+                )
+            checked_path(src_task)
+            arch_dir = folder / "archive"
+            checked_path(arch_dir)
+            arch_dir.mkdir(exist_ok=True)
+            seq_num = len(rows) + 1
+            archive_name = f"{seq_num:04d}-{job}.md"
+            dst_task = arch_dir / archive_name
+            checked_path(dst_task)
+            raw_task = src_task.read_bytes()
+            fd = os.open(dst_task, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+            try:
+                with os.fdopen(fd, "wb") as af:
+                    af.write(raw_task)
+            except Exception:
+                dst_task.unlink(missing_ok=True)
+                raise
+            archived_rel = f"archive/{archive_name}"
+        resolved_root = None
+        if stage == "requested":
+            resolved_root = _resolve_root_for_new_job(job, rows)
         e = dict(
             project=project,
             job=job,
@@ -401,6 +420,7 @@ def record(folder: Path, job: str, stage: str, text: str, *, project: str, archi
             stage=stage,
             text=text.strip(),
             **{k: v for k, v in details.items() if v},
+            **({"root_job": resolved_root} if resolved_root and resolved_root != _base_job_id(job) else {}),
             **({"task_archive": archived_rel} if archived_rel else {}),
         )
         with (folder / "progress.jsonl").open("ab") as f:
@@ -441,6 +461,28 @@ def _make_rework_job_id(root_job: str, attempt_num: int) -> str:
     return f"{trimmed}{suffix}"
 
 
+def _job_roots_from(rows) -> dict[str, str]:
+    roots: dict[str, str] = {}
+    for e in rows:
+        j = e["job"]
+        if j not in roots:
+            roots[j] = e.get("root_job") or _base_job_id(j)
+    return roots
+
+
+def _resolve_root_for_new_job(job: str, rows) -> str:
+    base = _base_job_id(job)
+    if base == job:
+        return job
+    roots = _job_roots_from(rows)
+    for e in reversed(rows):
+        if e["stage"] in ("changes", "failed"):
+            cand_root = roots.get(e["job"], _base_job_id(e["job"]))
+            if any(_make_rework_job_id(cand_root, k) == job for k in range(1, 32)):
+                return cand_root
+    return base
+
+
 def resume(folder: Path, project: str):
     rows = events_with_grace(folder, project=project)
     if not rows:
@@ -456,6 +498,8 @@ def resume(folder: Path, project: str):
                 max_rework_attempts=MAX_REWORK_ATTEMPTS,
                 auto_rework_allowed=True,
                 can_dispatch=True,
+                auto_dispatch_allowed=True,
+                pending_review_jobs=[],
                 event_count=0,
                 summary="尚无历史任务记录，可直接规划并派发首个任务。",
                 checks="",
@@ -465,15 +509,17 @@ def resume(folder: Path, project: str):
             )
         )
     open_jobs = open_jobs_from(rows)
+    pending_review = pending_review_jobs_from(rows)
     target_job = open_jobs[0]["job"] if open_jobs else rows[-1]["job"]
     task_rows = [e for e in rows if e["job"] == target_job]
     last = task_rows[-1]
     stage = last["stage"]
-    root_job = _base_job_id(target_job)
+    job_roots = _job_roots_from(rows)
+    root_job = job_roots.get(target_job, _base_job_id(target_job))
     latest_by_job = {e["job"]: e["stage"] for e in rows}
     failed_family = [
         j for j, st in latest_by_job.items()
-        if _base_job_id(j) == root_job and st in ("changes", "failed")
+        if job_roots.get(j, _base_job_id(j)) == root_job and st in ("changes", "failed")
     ]
     failure_count = len(failed_family)
     rework_attempts = sum(1 for j in failed_family if j != root_job)
@@ -489,6 +535,8 @@ def resume(folder: Path, project: str):
     next_action = RESUME_NEXT_ACTION[stage]
     if stage == "changes" and not auto_rework_allowed:
         next_action = "pause_for_user"
+    can_dispatch = (len(open_jobs) == 0)
+    auto_dispatch_allowed = can_dispatch and (next_action not in ("pause_for_user", "report_failure", "stopped"))
 
     payload = dict(
         project=project,
@@ -500,7 +548,9 @@ def resume(folder: Path, project: str):
         rework_attempts=rework_attempts,
         max_rework_attempts=MAX_REWORK_ATTEMPTS,
         auto_rework_allowed=auto_rework_allowed,
-        can_dispatch=(len(open_jobs) == 0),
+        can_dispatch=can_dispatch,
+        auto_dispatch_allowed=auto_dispatch_allowed,
+        pending_review_jobs=pending_review,
         event_count=len(rows),
         at=last["at"],
         summary=last["text"],

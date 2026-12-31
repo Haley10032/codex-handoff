@@ -50,7 +50,7 @@ class TaskLogTemplateTests(unittest.TestCase):
         self.assertEqual(data["event_count"], 0)
         self.assertEqual(data["active_jobs"], [])
         self.assertEqual(data["protocol_version"], 1)
-        self.assertEqual(data["script_version"], "1.3.2")
+        self.assertEqual(data["script_version"], "1.3.3")
         self.assertEqual(data["open_jobs"], [])
         self.assertEqual(data["pending_review_jobs"], [])
         self.assertTrue(data["can_dispatch"])
@@ -431,6 +431,7 @@ class TaskLogTemplateTests(unittest.TestCase):
         self.assertEqual(data["failure_count"], 3)
         self.assertEqual(data["rework_attempts"], 2)
         self.assertFalse(data["auto_rework_allowed"])
+        self.assertFalse(data["auto_dispatch_allowed"])
         self.assertEqual(data["next_action"], "pause_for_user")
         self.assertNotIn("suggested_rework_job", data)
 
@@ -477,8 +478,22 @@ class TaskLogTemplateTests(unittest.TestCase):
         code, req, _ = self.run_cli("001", rework_id, "requested", "Rework long job", "--checks", "ok")
         self.assertEqual(code, 0)
         self.assertTrue(req["ok"])
+        self.run_cli("001", rework_id, "received", "Got rework")
+        self.run_cli("001", rework_id, "done", "Done rework", "--checks", "ok")
+        self.run_cli("001", rework_id, "changes", "Still failing")
+        code, rdata2, _ = self.run_cli("001", "AUTO", "resume")
+        self.assertEqual(code, 0)
+        self.assertEqual(rdata2["root_job"], long_job)
+        self.assertEqual(rdata2["failure_count"], 2)
+        self.assertEqual(rdata2["rework_attempts"], 1)
 
     def test_optional_archive_task_flag_and_legacy_done_overlap_replay(self):
+        # Missing current_task.md with --archive-task must fail fast with TASK_FILE_NOT_FOUND (no dirty requested).
+        code, err, _ = self.run_cli("001", "JOB-MISS", "requested", "Missing brief", "--checks", "ok", "--archive-task")
+        self.assertEqual(code, 3)
+        self.assertEqual(err["error_code"], "TASK_FILE_NOT_FOUND")
+        self.assertFalse((self.handoff_dir / "progress.jsonl").exists())
+
         # Without --archive-task, archive/ directory is NOT created.
         task_md = self.workspace / "tmp" / "current_task.md"
         task_md.write_text("# Task Brief\nFull spec details here.\n", encoding="utf-8")
@@ -488,27 +503,35 @@ class TaskLogTemplateTests(unittest.TestCase):
         self.assertFalse((self.handoff_dir / "archive").exists())
         self.run_cli("001", "JOB-NOARCH", "cancelled", "Done testing")
 
-        # With --archive-task, current_task.md is archived cleanly.
-        code, data, _ = self.run_cli("001", "JOB-ARCH", "requested", "With archive", "--checks", "ok", "--archive-task")
+        # With --archive-task, seq-prefixed archive prevents Windows case-collision overwrite (Demo vs demo).
+        task_md.write_text("first brief", encoding="utf-8")
+        code, d1, _ = self.run_cli("001", "Demo", "requested", "With archive 1", "--checks", "ok", "--archive-task")
         self.assertEqual(code, 0)
-        self.assertEqual(data["task_archive"], "archive/JOB-ARCH.md")
-        archived = self.handoff_dir / "archive" / "JOB-ARCH.md"
-        self.assertTrue(archived.exists())
-        self.assertIn("Full spec details here.", archived.read_text(encoding="utf-8"))
+        self.assertTrue(d1["task_archive"].startswith("archive/"))
+        self.run_cli("001", "Demo", "cancelled", "Stop 1")
 
-        # Legacy log where job A was done when job B started still replays cleanly (not LOG_CORRUPTED).
+        task_md.write_text("second brief", encoding="utf-8")
+        code, d2, _ = self.run_cli("001", "demo", "requested", "With archive 2", "--checks", "ok", "--archive-task")
+        self.assertEqual(code, 0)
+        self.assertNotEqual(d1["task_archive"], d2["task_archive"])
+        self.assertEqual((self.handoff_dir / d1["task_archive"]).read_text(encoding="utf-8"), "first brief")
+        self.assertEqual((self.handoff_dir / d2["task_archive"]).read_text(encoding="utf-8"), "second brief")
+
+        # Legacy log where A=done and B=running prioritizes active B while listing A as pending_review.
         legacy_rows = [
             {"project": "001", "job": "OLD-A", "seq": 1, "at": "2026-12-31T10:00:00+08:00", "stage": "requested", "text": "A"},
             {"project": "001", "job": "OLD-A", "seq": 2, "at": "2026-12-31T10:01:00+08:00", "stage": "received", "text": "A"},
             {"project": "001", "job": "OLD-A", "seq": 3, "at": "2026-12-31T10:02:00+08:00", "stage": "done", "text": "A", "checks": "ok"},
             {"project": "001", "job": "OLD-B", "seq": 4, "at": "2026-12-31T10:03:00+08:00", "stage": "requested", "text": "B"},
-            {"project": "001", "job": "OLD-A", "seq": 5, "at": "2026-12-31T10:04:00+08:00", "stage": "accepted", "text": "A ok", "checks": "ok"},
+            {"project": "001", "job": "OLD-B", "seq": 5, "at": "2026-12-31T10:04:00+08:00", "stage": "received", "text": "B"},
+            {"project": "001", "job": "OLD-B", "seq": 6, "at": "2026-12-31T10:05:00+08:00", "stage": "running", "text": "B"},
         ]
         (self.handoff_dir / "progress.jsonl").write_text("\n".join(json.dumps(r) for r in legacy_rows) + "\n", encoding="utf-8")
-        code, pdata, _ = self.run_cli("001", "INIT", "probe")
+        code, rdata, _ = self.run_cli("001", "AUTO", "resume")
         self.assertEqual(code, 0)
-        self.assertTrue(pdata["log_ok"])
-        self.assertFalse(pdata["can_dispatch"])
+        self.assertEqual(rdata["job"], "OLD-B")
+        self.assertEqual(rdata["next_action"], "wait")
+        self.assertEqual(rdata["pending_review_jobs"], [{"job": "OLD-A", "stage": "done"}])
 
     def test_wait_skips_reparsing_when_file_stat_unchanged_and_wakes_on_update(self):
         self.run_cli("001", "JOB-CACHE", "requested", "Check wait cache")

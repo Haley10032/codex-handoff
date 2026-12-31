@@ -113,7 +113,7 @@ python "<WORKSPACE>\tmp\handoff\task_log.py" 001 AUTO resume
 ```json
 {
   "ok": true,
-  "script_version": "1.3.2",
+  "script_version": "1.3.3",
   "protocol_version": 1,
   "project": "001",
   "job": "PROJ-P1A",
@@ -159,7 +159,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\co
 ```json
 {
   "ok": false,
-  "script_version": "1.3.2",
+  "script_version": "1.3.3",
   "protocol_version": 1,
   "error_code": "PROJECT_MISMATCH",
   "error": "独立脚本已绑定项目 001，收到 002",
@@ -194,7 +194,7 @@ codex-handoff/
 ├── scripts/
 │   ├── codex_queue.ps1          # Windows 自动探测最新 codex.exe 并安全投递的包装脚本（UTF-8 BOM）
 │   ├── doctor.ps1               # Windows 一键/分域环境与工作区版本自检脚本（UTF-8 BOM）
-│   └── task_log_template.py     # 纯标准库项目交接日志脚本模板（v1.3.2, protocol v1）
+│   └── task_log_template.py     # 纯标准库项目交接日志脚本模板（v1.3.3, protocol v1）
 └── tests/
     └── test_task_log.py         # task_log_template.py 完整回归单元测试
 ```
