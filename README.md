@@ -100,7 +100,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\co
 
 ## 快速上手（一句话开箱）
 
-1. 在 **Codex 桌面端** 打开对应项目的对话（保持打开即可）。
+> **重要前提：同一个项目工作区（沙箱目录）**
+> **Antigravity 打开的项目文件夹** 与 **Codex 桌面端对话绑定的项目文件夹** 必须是**同一个目录**（即处于同一个工作区沙箱根目录下）。否则两边无法共同读写 `<WORKSPACE>/tmp/handoff/` 里的任务书与交接日志，会出现权限错误或接单失败。
+
+1. 在 **Codex 桌面端** 打开对应项目的对话（保持打开，并确认其工作目录与 Antigravity 当前打开的文件夹一致）。
 2. 在 **Antigravity 新对话** 中直接发送：
 
 ```text

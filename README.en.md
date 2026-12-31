@@ -79,7 +79,10 @@ Clone or copy this repository into `<YOUR_PROJECT_ROOT>/.agents/skills/codex-han
 
 ## Quick Start (One Sentence)
 
-1. Open your project's conversation in **Codex Desktop** (leave it open).
+> **Important: Same Project Workspace (Sandbox Root)**
+> Make sure your **Antigravity workspace** and your **Codex Desktop conversation** are both opened in the **exact same project directory** (same sandbox root). Otherwise, one agent's sandbox will not have write access to `<WORKSPACE>/tmp/handoff/`, causing permission errors or failed handoffs.
+
+1. Open your project's conversation in **Codex Desktop** (leave it open, pointed at the same folder as your Antigravity workspace).
 2. In a **new Antigravity chat**, simply say:
 
 ```text
