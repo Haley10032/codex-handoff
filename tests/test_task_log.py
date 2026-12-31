@@ -50,7 +50,7 @@ class TaskLogTemplateTests(unittest.TestCase):
         self.assertEqual(data["event_count"], 0)
         self.assertEqual(data["active_jobs"], [])
         self.assertEqual(data["protocol_version"], 1)
-        self.assertEqual(data["script_version"], "1.4.0")
+        self.assertEqual(data["script_version"], "1.4.1")
         self.assertIsNone(data["thread_id"])
         self.assertEqual(data["open_jobs"], [])
         self.assertEqual(data["pending_review_jobs"], [])
@@ -577,6 +577,30 @@ class TaskLogTemplateTests(unittest.TestCase):
         code, rdata, _ = self.run_cli("001", "AUTO", "resume")
         self.assertEqual(code, 0)
         self.assertEqual(rdata["thread_id"], bound_uuid)
+
+    def test_archive_kept_if_fsync_fails_after_log_persisted(self):
+        spec = importlib.util.spec_from_file_location("task_log_fsync_test", self.script)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        (self.workspace / "tmp" / "current_task.md").write_text("important brief", encoding="utf-8")
+
+        with mock.patch.object(mod.os, "fsync", side_effect=OSError("simulated fsync error")):
+            with self.assertRaises(OSError):
+                mod.record(
+                    self.handoff_dir,
+                    "JOB-FSYNC",
+                    "requested",
+                    "Persisted before fsync",
+                    project="001",
+                    archive_task=True,
+                )
+
+        # Log row was persisted, so the referenced archive file MUST NOT be deleted.
+        rows = mod.events(self.handoff_dir, project="001")
+        self.assertEqual(len(rows), 1)
+        arch = self.handoff_dir / rows[0]["task_archive"]
+        self.assertTrue(arch.exists())
+        self.assertEqual(arch.read_text(encoding="utf-8"), "important brief")
 
     def test_wait_skips_reparsing_when_file_stat_unchanged_and_wakes_on_update(self):
         self.run_cli("001", "JOB-CACHE", "requested", "Check wait cache")

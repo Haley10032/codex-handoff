@@ -105,7 +105,9 @@ providing a UUID or project ID (e.g. "帮我绑定 Codex，一起开发这个项
    `task_log.py <PROJECT_ID> AUTO resume`). If `thread_id` is already set, confirm
    and reuse it directly!
 2. **Discover candidate Codex threads** (`BypassSandbox: true`, read-only metadata
-   index via official `codex app-server` `thread/list` — never reads chat bodies):
+   index via official `codex app-server` `thread/list` — reads thread titles / short
+   first-message snippets, never full conversation history; pass `-NoPreview` to
+   omit first-message snippets entirely):
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File "<SKILL_DIR>\scripts\codex_queue.ps1" -ListThreads -Workspace "<WORKSPACE>" -Json
    ```
@@ -194,7 +196,11 @@ Allow" persists even after Codex Desktop auto-updates:
 # Windows (PowerShell)
 powershell -NoProfile -ExecutionPolicy Bypass -File "<SKILL_DIR>\scripts\codex_queue.ps1" -Thread <THREAD_UUID> -Workspace "<WORKSPACE>"
 ```
-*(By default on Windows, the wrapper runs `codex queue --thread <THREAD_UUID> --message ... --resume` silently without stealing focus. Pass `-NoResume` to omit `--resume`, or `-OpenThread` to open `codex://threads/<THREAD_UUID>` immediately.)*
+*(By default on Windows, the wrapper validates `-Thread` against `DEFAULT_THREAD`
+if bound in `tmp\handoff\task_log.py` (pass `-ForceThread` to override intentionally),
+and runs `codex queue --thread <THREAD_UUID> --message ... --resume` silently without
+stealing focus. Pass `-NoResume` to omit `--resume`, or `-OpenThread` to open
+`codex://threads/<THREAD_UUID>` immediately.)*
 ```bash
 # macOS / Linux
 codex queue --thread <THREAD_UUID> --message "请读取 <WORKSPACE>/tmp/current_task.md 并按其中指定的任务号与 task_log.py 流程执行，完成后回报 done。" --resume

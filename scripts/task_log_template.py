@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 
-SCRIPT_VERSION = "1.4.0"
+SCRIPT_VERSION = "1.4.1"
 PROTOCOL_VERSION = 1
 MAX_REWORK_ATTEMPTS = 2
 
@@ -439,7 +439,16 @@ def record(folder: Path, job: str, stage: str, text: str, *, project: str, archi
                 os.fsync(f.fileno())
         except Exception:
             if archived_path is not None:
-                archived_path.unlink(missing_ok=True)
+                persisted = False
+                try:
+                    persisted = any(
+                        r.get("seq") == e["seq"] and r.get("job") == job
+                        for r in events(folder, project=project)
+                    )
+                except Exception:
+                    persisted = False
+                if not persisted:
+                    archived_path.unlink(missing_ok=True)
             raise
         try:
             render(folder, rows + [e])

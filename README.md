@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
-[![Platform: Windows | macOS | Linux](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](#快速安装-1-分钟)
+[![Platform: Windows Verified | macOS & Linux CLI](https://img.shields.io/badge/Platform-Windows%20Verified%20%7C%20macOS%20%26%20Linux%20CLI-lightgrey.svg)](#快速安装-1-分钟)
 
 > **防御龙说话看不懂？让哈基米帮你解释明白，哈基米还能帮你检查工作哦！**
 
@@ -37,7 +37,7 @@ flowchart TD
 
 ## 核心特点
 
-- **一句开箱绑定（`-ListThreads` + `DEFAULT_THREAD`）**：无需手查 UUID、工作区路径、Python 路径或项目编号——通过官方 `codex app-server` 的 `thread/list` 只读索引列出当前工作区下的 Codex 桌面对话供你点选确认，并把选定 UUID 记住在工作区 `task_log.py` 的 `DEFAULT_THREAD` 中（零额外配置文件，项目编号默认 `001`）。
+- **一句开箱绑定（`-ListThreads` + `DEFAULT_THREAD`）**：无需手查 UUID、工作区路径、Python 路径或项目编号——通过官方 `codex app-server` 的 `thread/list` 只读索引列出当前工作区下的 Codex 桌面对话供你点选确认（仅读标题/首句短摘要，不读完整历史；可加 `-NoPreview` 彻底关闭首句摘要），并把选定 UUID 记住在工作区 `task_log.py` 的 `DEFAULT_THREAD` 中（零额外配置文件，项目编号默认 `001`；派单时自动核对 `DEFAULT_THREAD` 防止误发到错误对话）。
 - **不抢对话锁**：使用 `codex queue --thread <UUID>` 投递消息，避开 Windows 下 `codex exec resume` 的 Active Writer 锁冲突（`code -32600`），Codex 桌面端保持打开即可自动接单。
 - **三层防卡死 + 默认不抢焦点**：
   1. **静默后台唤醒（默认）**：`scripts/codex_queue.ps1` 默认带 `--resume`，优先通过本地 daemon 后台拉起目标线程，**不弹出窗口、不打断当前打字**；
@@ -46,17 +46,17 @@ flowchart TD
 - **一键环境诊断（`doctor.ps1`）+ 版本漂移检测**：安装或升级 Skill 后，运行 `scripts/doctor.ps1` 即可一次性检查 Codex CLI、`codex queue --resume`、`codex://` 协议、Python 3.10+、UUID 格式、工作区 `task_log.py` 版本匹配（`SCRIPT_VERSION` / `PROTOCOL_VERSION`）、日志完整性与残留活跃任务。
 - **无歧义退出码 + 结构化错误 JSON**：所有成功与异常均输出标准 JSON（含 `ok`、`error_code`、`retryable`、`script_version`、`protocol_version`），彻底区分项目不匹配、任务不存在、日志损坏、权限不足、接单超时与总超时。
 - **自动适配 Codex 升级 + 免反复弹窗**：Windows 下 `scripts/codex_queue.ps1` 按语义版本号自动探测最新 `OpenAI.Codex` AppX 包（含 `WindowsApps` / `PATH` 回退），命令路径固定，首次点一次 **Always Allow** 后，即便 Codex Desktop 自动升级也无需重新授权。
-- **一键恢复监督（`resume`）**：新开对话或上下文压缩重启后，执行 `task_log.py <PROJECT_ID> AUTO resume` 即可一次拿到最新任务号、`root_job`、状态、`next_action`、`can_dispatch`、返工统计（`rework_attempts` / `suggested_rework_job` / 连续 2 次返工失败自动返回 `pause_for_user`）以及分开记录的 `delivery_checks` / `review_checks`；登记任务时也支持可选 `--archive-task` 将本轮完整 `tmp/current_task.md` 归档到 `tmp/handoff/archive/<JOB_ID>.md`。
-- **零权限冲突 + 零 Token 后台等待（`stat()` 指纹缓存）**：交接目录 `<WORKSPACE>/tmp/handoff/` 位于当前项目工作区内，纯 Python 标准库实现，挂机等待零模型额度消耗；`wait` 内置文件 `(size, mtime_ns, ino)` 指纹缓存，文件未变化时跳过重复读盘与 JSON 解析。
+- **一键恢复监督（`resume`）**：新开对话或上下文压缩重启后，执行 `task_log.py <PROJECT_ID> AUTO resume` 即可一次拿到最新任务号、`root_job`、状态、`next_action`、`can_dispatch`、返工统计（`rework_attempts` / `suggested_rework_job` / 连续 2 次返工失败自动返回 `pause_for_user`）以及分开记录的 `delivery_checks` / `review_checks`；登记任务时也支持可选 `--archive-task` 将本轮完整 `tmp/current_task.md` 归档到 `tmp/handoff/archive/<seq>-<JOB_ID>.md`。
+- **项目内交接（减少跨工作区权限冲突）+ 零 Token 后台等待（`stat()` 指纹缓存）**：交接目录 `<WORKSPACE>/tmp/handoff/` 位于当前项目工作区内，纯 Python 标准库实现，挂机等待零模型额度消耗；`wait` 内置文件 `(size, mtime_ns, ino)` 指纹缓存，文件未变化时跳过重复读盘与 JSON 解析。
 
 ---
 
 ## 快速安装（1 分钟）
 
-### 前提条件
-- 已安装 **Antigravity**；
-- 已安装支持 `codex queue` 的 **Codex Desktop / CLI**；
-- 本机有 Python 3.10+（Windows 也可直接复用 Codex 自带运行时 Python，无需安装任何第三方包）。
+### 前提条件与平台支持
+- 已安装 **Antigravity** 与支持 `codex queue` 的 **Codex Desktop / CLI**；
+- 本机有 **Python 3.10+**（Windows 也可直接复用 Codex 自带运行时 Python，无需安装任何第三方包）；
+- **平台说明**：`scripts/codex_queue.ps1`（自动版本探测、`-ListThreads`）与 `scripts/doctor.ps1` 已在 **Windows 10/11 + PowerShell 5.1** 实机验证；**macOS / Linux** 用户可直接按 `SKILL.md` 中的原生 `codex queue` 与 `python3 task_log.py` 命令使用。
 
 ### 方式一：直接 `git clone` 到全局 Skills 目录（推荐，所有项目生效）
 
@@ -111,7 +111,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\co
 ```
 
 3. Antigravity 会自动调用 `codex_queue.ps1 -ListThreads` 列出当前工作区下的 Codex 对话供你点选确认，并自动用默认项目编号 `001` 初始化并记录 `DEFAULT_THREAD`。
-4. 第一次执行派单脚本 `codex_queue.ps1` 时点一次 **Always Allow**；以后换新对话直接说 **「继续昨天的开发工作」**，一条 `resume` 即可同时取回最新进度和已绑定的 Codex 对话 UUID。
+4. 首次执行派单脚本 `codex_queue.ps1` 时可按需点 **Always Allow**（也可选择每次手动确认）；以后换新对话直接说 **「继续昨天的开发工作」**，一条 `resume` 即可同时取回最新进度和已绑定的 Codex 对话 UUID。
 
 ### 跨天 / 新对话一键恢复监督
 
@@ -124,7 +124,7 @@ python "<WORKSPACE>\tmp\handoff\task_log.py" 001 AUTO resume
 ```json
 {
   "ok": true,
-  "script_version": "1.4.0",
+  "script_version": "1.4.1",
   "protocol_version": 1,
   "project": "001",
   "thread_id": "019a0000-0000-7000-8000-000000000001",
@@ -175,7 +175,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\co
 ```json
 {
   "ok": false,
-  "script_version": "1.4.0",
+  "script_version": "1.4.1",
   "protocol_version": 1,
   "error_code": "PROJECT_MISMATCH",
   "error": "独立脚本已绑定项目 001，收到 002",
@@ -211,7 +211,7 @@ codex-handoff/
 ├── scripts/
 │   ├── codex_queue.ps1          # Windows 自动探测最新 codex.exe、列出候选对话与安全投递脚本（UTF-8 BOM）
 │   ├── doctor.ps1               # Windows 一键/分域环境与工作区版本自检脚本（UTF-8 BOM）
-│   └── task_log_template.py     # 纯标准库项目交接日志脚本模板（v1.4.0, protocol v1）
+│   └── task_log_template.py     # 纯标准库项目交接日志脚本模板（v1.4.1, protocol v1）
 └── tests/
     └── test_task_log.py         # task_log_template.py 完整回归单元测试
 ```

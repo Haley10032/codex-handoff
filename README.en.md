@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
-[![Platform: Windows | macOS | Linux](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](#quick-install-1-minute)
+[![Platform: Windows Verified | macOS & Linux CLI](https://img.shields.io/badge/Platform-Windows%20Verified%20%7C%20macOS%20%26%20Linux%20CLI-lightgrey.svg)](#quick-install-1-minute)
 
 > **Can't make sense of what Codex is saying? Let Antigravity explain it clearly — and independently double-check all of Codex's work for you!**
 
@@ -37,7 +37,7 @@ flowchart TD
 
 ## Core Features
 
-- **One-Sentence Setup (`-ListThreads` + `DEFAULT_THREAD`)**: No need to manually dig up a Thread UUID, workspace path, Python path, or project ID. `codex_queue.ps1 -ListThreads` queries the official `codex app-server` `thread/list` index (`useStateDbOnly: true`, read-only metadata — never reads chat bodies), lets you pick your thread interactively, and saves it to `DEFAULT_THREAD` inside your workspace's `task_log.py` (zero extra config files, defaults to project `001`).
+- **One-Sentence Setup (`-ListThreads` + `DEFAULT_THREAD`)**: No need to manually dig up a Thread UUID, workspace path, Python path, or project ID. `codex_queue.ps1 -ListThreads` queries the official `codex app-server` `thread/list` index (`useStateDbOnly: true` — reads thread titles and short first-message snippets, never full history; pass `-NoPreview` to omit previews), lets you pick your thread interactively, and saves it to `DEFAULT_THREAD` inside your workspace's `task_log.py` (zero extra config files, defaults to project `001`; dispatch verifies `-Thread` matches `DEFAULT_THREAD` unless `-ForceThread` is passed).
 - **No Conversation Lock Conflicts**: Enqueues tasks via `codex queue --thread <UUID>` instead of `codex exec resume`, avoiding the Windows Active Writer lock conflict (`code -32600`) so you can keep Codex Desktop open the whole time.
 - **3-Layer Wakeup Without Stealing Focus**:
   1. **Silent daemon resume (default)**: `scripts/codex_queue.ps1` passes `--resume` by default so the local daemon wakes the thread in the background without popping windows or stealing keyboard focus.
@@ -52,10 +52,10 @@ flowchart TD
 
 ## Quick Install (1 Minute)
 
-### Prerequisites
-- **Antigravity** installed;
-- **Codex Desktop / CLI** with `codex queue` support;
-- **Python 3.10+** (on Windows, can automatically reuse Codex's bundled runtime Python — zero third-party packages required).
+### Prerequisites & Platform Support
+- **Antigravity** and **Codex Desktop / CLI** with `codex queue` support;
+- **Python 3.10+** (on Windows, can automatically reuse Codex's bundled runtime Python — zero third-party packages required);
+- **Platform notes**: `scripts/codex_queue.ps1` (auto version discovery, `-ListThreads`) and `scripts/doctor.ps1` are verified on **Windows 10/11 + PowerShell 5.1**. **macOS / Linux** users run the direct `codex queue` and `python3 task_log.py` commands documented in `SKILL.md`.
 
 ### Option 1: Global Install via `git clone` (Recommended — Works in All Projects)
 
@@ -90,7 +90,7 @@ Bind Codex for this project and supervise our work together. Goal: <describe you
 ```
 
 3. Antigravity runs `codex_queue.ps1 -ListThreads` to list candidate threads in your current workspace, asks you to pick and confirm one, initializes `tmp/handoff/task_log.py` with project `001` and `DEFAULT_THREAD`, and starts supervising.
-4. Click **Always Allow** once on the first `codex_queue.ps1` dispatch (the wrapper auto-resolves future Codex Desktop upgrades so your approval keeps working). On future days or new chats, just say **"Resume yesterday's work"** — a single `resume` command recovers both the latest milestone state and your bound `thread_id`.
+4. Optionally click **Always Allow** on the first `codex_queue.ps1` dispatch (or approve each dispatch individually if you prefer). On future days or new chats, just say **"Resume yesterday's work"** — a single `resume` command recovers both the latest milestone state and your bound `thread_id`.
 
 ### Useful Commands (Windows PowerShell)
 
@@ -141,7 +141,7 @@ codex-handoff/
 ├── scripts/
 │   ├── codex_queue.ps1          # Windows version-proof Codex resolver, -ListThreads & queue wrapper (UTF-8 BOM)
 │   ├── doctor.ps1               # Windows privilege-isolated environment & workspace diagnostics (UTF-8 BOM)
-│   └── task_log_template.py     # Pure-stdlib workspace handoff journal (v1.4.0, protocol v1)
+│   └── task_log_template.py     # Pure-stdlib workspace handoff journal (v1.4.1, protocol v1)
 └── tests/
     └── test_task_log.py         # Offline regression unit test suite
 ```

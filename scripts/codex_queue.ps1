@@ -19,6 +19,10 @@ param(
 
     [switch]$ListThreads,
 
+    [switch]$NoPreview,
+
+    [switch]$ForceThread,
+
     [int]$Limit = 10,
 
     [switch]$Json
@@ -91,8 +95,18 @@ function Read-LineWithTimeout {
     return $task.Result
 }
 
+function Read-BoundThread {
+    param([string]$WsClean)
+    $wsTaskLog = Join-Path $WsClean "tmp\handoff\task_log.py"
+    if (-not (Test-Path -LiteralPath $wsTaskLog -PathType Leaf)) { return $null }
+    $content = [System.IO.File]::ReadAllText($wsTaskLog, [System.Text.Encoding]::UTF8)
+    $m = [regex]::Match($content, "(?m)^DEFAULT_THREAD\s*=\s*['""]([^'""\r\n]+)['""]")
+    if ($m.Success) { return $m.Groups[1].Value.Trim() }
+    return $null
+}
+
 function Invoke-ListThreads {
-    param([string]$CodexPath, [string]$CwdFilter, [int]$MaxItems, [bool]$AsJson)
+    param([string]$CodexPath, [string]$CwdFilter, [int]$MaxItems, [bool]$AsJson, [bool]$SkipPreview)
 
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $CodexPath
@@ -106,16 +120,21 @@ function Invoke-ListThreads {
     $psi.CreateNoWindow = $true
 
     $proc = [System.Diagnostics.Process]::Start($psi)
+    $utf8In = $null
     $items = @()
     try {
+        # Use explicit UTF-8 (no BOM) writer so non-ASCII / Chinese paths never get mangled by OEM/GBK codepages.
+        $utf8In = [System.IO.StreamWriter]::new($proc.StandardInput.BaseStream, [System.Text.UTF8Encoding]::new($false))
+        $utf8In.AutoFlush = $true
+
         $initReq = @{
             jsonrpc = "2.0"
             id      = 1
             method  = "initialize"
-            params  = @{ clientInfo = @{ name = "codex-handoff"; version = "1.4.0" } }
+            params  = @{ clientInfo = @{ name = "codex-handoff"; version = "1.4.1" } }
         } | ConvertTo-Json -Depth 5 -Compress
 
-        $initedNote = '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+        $initedNote = '{"jsonrpc":"2.0","method":"initialized"}'
 
         $listParams = [ordered]@{
             limit          = [Math]::Max(1, [Math]::Min(50, $MaxItems))
@@ -134,14 +153,12 @@ function Invoke-ListThreads {
             params  = $listParams
         } | ConvertTo-Json -Depth 5 -Compress
 
-        $proc.StandardInput.WriteLine($initReq)
-        $proc.StandardInput.Flush()
+        $utf8In.WriteLine($initReq)
         $r1 = Read-LineWithTimeout -Reader $proc.StandardOutput -TimeoutMs 8000
         if ($null -eq $r1) { throw "Timed out waiting for codex app-server initialize response." }
 
-        $proc.StandardInput.WriteLine($initedNote)
-        $proc.StandardInput.WriteLine($listReq)
-        $proc.StandardInput.Flush()
+        $utf8In.WriteLine($initedNote)
+        $utf8In.WriteLine($listReq)
 
         $deadline = [DateTime]::UtcNow.AddSeconds(10)
         $resp = $null
@@ -149,8 +166,10 @@ function Invoke-ListThreads {
             $remMs = [int][Math]::Max(500, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
             $line = Read-LineWithTimeout -Reader $proc.StandardOutput -TimeoutMs $remMs
             if ($null -eq $line) { break }
-            if ($line -match '"id"\s*:\s*2\b') {
-                $resp = $line | ConvertFrom-Json
+            $parsed = $null
+            try { $parsed = $line | ConvertFrom-Json } catch { continue }
+            if ($parsed -and ($parsed.PSObject.Properties.Name -contains "id") -and ($parsed.id -eq 2)) {
+                $resp = $parsed
                 break
             }
         }
@@ -165,18 +184,18 @@ function Invoke-ListThreads {
         foreach ($t in $rawList) {
             $idx++
             $tid = [string]$t.id
-            $shortId = if ($tid.Length -gt 8) { "..." + $tid.Substring($tid.Length - 8) } else { $tid }
+            $shortId = if ($tid.Length -gt 8) { $tid.Substring($tid.Length - 8) } else { $tid }
             $rawTitle = ""
             if ($t.PSObject.Properties.Name -contains "name" -and -not [string]::IsNullOrWhiteSpace([string]$t.name)) {
                 $rawTitle = [string]$t.name
             } elseif ($t.PSObject.Properties.Name -contains "title" -and -not [string]::IsNullOrWhiteSpace([string]$t.title)) {
                 $rawTitle = [string]$t.title
-            } elseif ($t.PSObject.Properties.Name -contains "preview" -and -not [string]::IsNullOrWhiteSpace([string]$t.preview)) {
+            } elseif ((-not $SkipPreview) -and ($t.PSObject.Properties.Name -contains "preview") -and -not [string]::IsNullOrWhiteSpace([string]$t.preview)) {
                 $rawTitle = [string]$t.preview
             }
             $cleanTitle = ($rawTitle -replace '[\r\n\t]+', ' ').Trim()
-            if ($cleanTitle.Length -gt 60) { $cleanTitle = $cleanTitle.Substring(0, 60) + "..." }
-            if ([string]::IsNullOrWhiteSpace($cleanTitle)) { $cleanTitle = "(无标题)" }
+            if ($cleanTitle.Length -gt 40) { $cleanTitle = $cleanTitle.Substring(0, 40) + "..." }
+            if ([string]::IsNullOrWhiteSpace($cleanTitle)) { $cleanTitle = "未命名对话 · $shortId" }
 
             $epoch = 0L
             if ($t.PSObject.Properties.Name -contains "updatedAt" -and $t.updatedAt) {
@@ -190,7 +209,7 @@ function Invoke-ListThreads {
             $items += [ordered]@{
                 index         = $idx
                 id            = $tid
-                short_id      = $shortId
+                short_id      = "..." + $shortId
                 title         = $cleanTitle
                 cwd           = [string]$t.cwd
                 updated_at    = $isoAt
@@ -198,6 +217,7 @@ function Invoke-ListThreads {
             }
         }
     } finally {
+        if ($utf8In) { try { $utf8In.Close() } catch {} }
         try { $proc.StandardInput.Close() } catch {}
         if (-not $proc.WaitForExit(2000)) { try { $proc.Kill() } catch {} }
     }
@@ -252,15 +272,23 @@ if ($ListThreads) {
     if ($PSBoundParameters.ContainsKey("Workspace") -and -not [string]::IsNullOrWhiteSpace($Workspace)) {
         $cwdFilter = [System.IO.Path]::GetFullPath($Workspace).TrimEnd('\', '/')
     }
-    Invoke-ListThreads -CodexPath $codexExe -CwdFilter $cwdFilter -MaxItems $Limit -AsJson ([bool]$Json)
+    Invoke-ListThreads -CodexPath $codexExe -CwdFilter $cwdFilter -MaxItems $Limit -AsJson ([bool]$Json) -SkipPreview ([bool]$NoPreview)
 }
 
 if ([string]::IsNullOrWhiteSpace($Thread)) {
     throw "Parameter -Thread is required unless -ResolveOnly or -ListThreads is specified."
 }
 
+$wsClean = [System.IO.Path]::GetFullPath($Workspace).TrimEnd('\', '/')
+
+if (-not $ForceThread) {
+    $bound = Read-BoundThread -WsClean $wsClean
+    if (-not [string]::IsNullOrWhiteSpace($bound) -and ($bound -ne $Thread)) {
+        throw "Refusing to dispatch: -Thread '$Thread' does not match bound DEFAULT_THREAD '$bound' in $wsClean\tmp\handoff\task_log.py. Pass -ForceThread to override intentionally."
+    }
+}
+
 if ([string]::IsNullOrWhiteSpace($Message)) {
-    $wsClean = [System.IO.Path]::GetFullPath($Workspace).TrimEnd('\', '/')
     $taskFile = Join-Path $wsClean "tmp\current_task.md"
     if (-not (Test-Path -LiteralPath $taskFile -PathType Leaf)) {
         throw "Task brief not found: $taskFile (write tmp\current_task.md before queuing, or pass -Message explicitly)."
