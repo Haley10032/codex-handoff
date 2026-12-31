@@ -18,11 +18,12 @@ import sys
 import tempfile
 import time
 
-SCRIPT_VERSION = "1.3.3"
+SCRIPT_VERSION = "1.4.0"
 PROTOCOL_VERSION = 1
 MAX_REWORK_ATTEMPTS = 2
 
-LOCAL_PROJECT = "001"  # Change to your 3-digit project ID when copying to a project.
+LOCAL_PROJECT = "001"  # 3-digit project ID (default '001' works out of the box).
+DEFAULT_THREAD = ""    # Optional bound Codex Desktop thread UUID (set during first-time setup).
 JOB_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 FIX_SUFFIX_RE = re.compile(r"(?:-FIX\d*)+$", re.IGNORECASE)
 LABEL = {
@@ -302,6 +303,7 @@ def probe(folder: Path):
         dict(
             folder=str(folder),
             project=LOCAL_PROJECT,
+            thread_id=(DEFAULT_THREAD or None),
             writable=True,
             log_ok=True,
             event_count=len(rows),
@@ -514,6 +516,7 @@ def resume(folder: Path, project: str):
         return with_meta(
             dict(
                 project=project,
+                thread_id=(DEFAULT_THREAD or None),
                 job=None,
                 root_job=None,
                 stage="empty",
@@ -565,6 +568,7 @@ def resume(folder: Path, project: str):
 
     payload = dict(
         project=project,
+        thread_id=(DEFAULT_THREAD or None),
         job=target_job,
         root_job=root_job,
         stage=stage,

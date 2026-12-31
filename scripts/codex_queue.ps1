@@ -15,7 +15,13 @@ param(
 
     [switch]$WakeOnly,
 
-    [switch]$ResolveOnly
+    [switch]$ResolveOnly,
+
+    [switch]$ListThreads,
+
+    [int]$Limit = 10,
+
+    [switch]$Json
 )
 
 $ErrorActionPreference = "Stop"
@@ -66,6 +72,162 @@ function Resolve-CodexExe {
     return $candidates[0]
 }
 
+function Format-RelativeTime {
+    param([long]$EpochSeconds)
+    if ($EpochSeconds -le 0) { return "" }
+    $dt = [DateTimeOffset]::FromUnixTimeSeconds($EpochSeconds).ToLocalTime()
+    $diff = [DateTimeOffset]::Now - $dt
+    if ($diff.TotalSeconds -lt 60) { return "刚刚" }
+    if ($diff.TotalMinutes -lt 60) { return ("{0} 分钟前" -f [int][Math]::Floor($diff.TotalMinutes)) }
+    if ($diff.TotalHours -lt 24) { return ("{0} 小时前" -f [int][Math]::Floor($diff.TotalHours)) }
+    if ($diff.TotalDays -lt 30) { return ("{0} 天前" -f [int][Math]::Floor($diff.TotalDays)) }
+    return $dt.ToString("yyyy-MM-dd")
+}
+
+function Read-LineWithTimeout {
+    param($Reader, [int]$TimeoutMs = 8000)
+    $task = $Reader.ReadLineAsync()
+    if (-not $task.Wait($TimeoutMs)) { return $null }
+    return $task.Result
+}
+
+function Invoke-ListThreads {
+    param([string]$CodexPath, [string]$CwdFilter, [int]$MaxItems, [bool]$AsJson)
+
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $CodexPath
+    $psi.Arguments = "app-server --listen stdio://"
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    $psi.CreateNoWindow = $true
+
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $items = @()
+    try {
+        $initReq = @{
+            jsonrpc = "2.0"
+            id      = 1
+            method  = "initialize"
+            params  = @{ clientInfo = @{ name = "codex-handoff"; version = "1.4.0" } }
+        } | ConvertTo-Json -Depth 5 -Compress
+
+        $initedNote = '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+
+        $listParams = [ordered]@{
+            limit          = [Math]::Max(1, [Math]::Min(50, $MaxItems))
+            archived       = $false
+            sortKey        = "updated_at"
+            sortDirection  = "desc"
+            useStateDbOnly = $true
+        }
+        if (-not [string]::IsNullOrWhiteSpace($CwdFilter)) {
+            $listParams["cwd"] = $CwdFilter
+        }
+        $listReq = @{
+            jsonrpc = "2.0"
+            id      = 2
+            method  = "thread/list"
+            params  = $listParams
+        } | ConvertTo-Json -Depth 5 -Compress
+
+        $proc.StandardInput.WriteLine($initReq)
+        $proc.StandardInput.Flush()
+        $r1 = Read-LineWithTimeout -Reader $proc.StandardOutput -TimeoutMs 8000
+        if ($null -eq $r1) { throw "Timed out waiting for codex app-server initialize response." }
+
+        $proc.StandardInput.WriteLine($initedNote)
+        $proc.StandardInput.WriteLine($listReq)
+        $proc.StandardInput.Flush()
+
+        $deadline = [DateTime]::UtcNow.AddSeconds(10)
+        $resp = $null
+        while ([DateTime]::UtcNow -lt $deadline) {
+            $remMs = [int][Math]::Max(500, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+            $line = Read-LineWithTimeout -Reader $proc.StandardOutput -TimeoutMs $remMs
+            if ($null -eq $line) { break }
+            if ($line -match '"id"\s*:\s*2\b') {
+                $resp = $line | ConvertFrom-Json
+                break
+            }
+        }
+        if ($null -eq $resp) { throw "Timed out waiting for codex app-server thread/list response." }
+        if ($resp.error) { throw ("codex app-server error: " + ($resp.error | ConvertTo-Json -Compress)) }
+
+        $rawList = if ($resp.result -and $resp.result.data) { @($resp.result.data) }
+                   elseif ($resp.result -and $resp.result.threads) { @($resp.result.threads) }
+                   else { @() }
+
+        $idx = 0
+        foreach ($t in $rawList) {
+            $idx++
+            $tid = [string]$t.id
+            $shortId = if ($tid.Length -gt 8) { "..." + $tid.Substring($tid.Length - 8) } else { $tid }
+            $rawTitle = ""
+            if ($t.PSObject.Properties.Name -contains "name" -and -not [string]::IsNullOrWhiteSpace([string]$t.name)) {
+                $rawTitle = [string]$t.name
+            } elseif ($t.PSObject.Properties.Name -contains "title" -and -not [string]::IsNullOrWhiteSpace([string]$t.title)) {
+                $rawTitle = [string]$t.title
+            } elseif ($t.PSObject.Properties.Name -contains "preview" -and -not [string]::IsNullOrWhiteSpace([string]$t.preview)) {
+                $rawTitle = [string]$t.preview
+            }
+            $cleanTitle = ($rawTitle -replace '[\r\n\t]+', ' ').Trim()
+            if ($cleanTitle.Length -gt 60) { $cleanTitle = $cleanTitle.Substring(0, 60) + "..." }
+            if ([string]::IsNullOrWhiteSpace($cleanTitle)) { $cleanTitle = "(无标题)" }
+
+            $epoch = 0L
+            if ($t.PSObject.Properties.Name -contains "updatedAt" -and $t.updatedAt) {
+                $epoch = [long]$t.updatedAt
+            } elseif ($t.PSObject.Properties.Name -contains "updated_at" -and $t.updated_at) {
+                $epoch = [long]$t.updated_at
+            }
+            $isoAt = if ($epoch -gt 0) { [DateTimeOffset]::FromUnixTimeSeconds($epoch).ToLocalTime().ToString("yyyy-MM-dd HH:mm") } else { "" }
+            $rel = Format-RelativeTime -EpochSeconds $epoch
+
+            $items += [ordered]@{
+                index         = $idx
+                id            = $tid
+                short_id      = $shortId
+                title         = $cleanTitle
+                cwd           = [string]$t.cwd
+                updated_at    = $isoAt
+                relative_time = $rel
+            }
+        }
+    } finally {
+        try { $proc.StandardInput.Close() } catch {}
+        if (-not $proc.WaitForExit(2000)) { try { $proc.Kill() } catch {} }
+    }
+
+    if ($AsJson) {
+        $out = [ordered]@{
+            ok      = $true
+            cwd     = if ($CwdFilter) { $CwdFilter } else { $null }
+            count   = $items.Count
+            threads = $items
+        }
+        Write-Output ($out | ConvertTo-Json -Depth 5)
+    } else {
+        $scopeLabel = if ($CwdFilter) { "工作区: $CwdFilter" } else { "全部工作区" }
+        Write-Output ""
+        Write-Output "Codex 候选对话（$scopeLabel，共 $($items.Count) 条）"
+        Write-Output ""
+        if ($items.Count -eq 0) {
+            Write-Output "未找到匹配的未归档对话。可在 Codex 桌面端新建该目录的对话，或手动提供 UUID。"
+        } else {
+            foreach ($it in $items) {
+                $timeStr = if ($it.relative_time) { "  ($($it.relative_time))" } else { "" }
+                Write-Output ("  {0}. [{1}] {2}{3}" -f $it.index, $it.short_id, $it.title, $timeStr)
+                Write-Output ("     UUID: {0}" -f $it.id)
+            }
+        }
+    }
+    exit 0
+}
+
 if ($WakeOnly) {
     if ([string]::IsNullOrWhiteSpace($Thread)) {
         throw "Parameter -Thread is required with -WakeOnly."
@@ -85,8 +247,16 @@ if ($ResolveOnly) {
     exit 0
 }
 
+if ($ListThreads) {
+    $cwdFilter = ""
+    if ($PSBoundParameters.ContainsKey("Workspace") -and -not [string]::IsNullOrWhiteSpace($Workspace)) {
+        $cwdFilter = [System.IO.Path]::GetFullPath($Workspace).TrimEnd('\', '/')
+    }
+    Invoke-ListThreads -CodexPath $codexExe -CwdFilter $cwdFilter -MaxItems $Limit -AsJson ([bool]$Json)
+}
+
 if ([string]::IsNullOrWhiteSpace($Thread)) {
-    throw "Parameter -Thread is required unless -ResolveOnly is specified."
+    throw "Parameter -Thread is required unless -ResolveOnly or -ListThreads is specified."
 }
 
 if ([string]::IsNullOrWhiteSpace($Message)) {

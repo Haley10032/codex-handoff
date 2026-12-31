@@ -28,6 +28,7 @@ flowchart TD
 
 ## 核心特点
 
+- **一句开箱绑定（`-ListThreads` + `DEFAULT_THREAD`）**：无需手查 UUID、工作区路径、Python 路径或项目编号——通过官方 `codex app-server` 的 `thread/list` 只读索引列出当前工作区下的 Codex 桌面对话供你点选确认，并把选定 UUID 记住在工作区 `task_log.py` 的 `DEFAULT_THREAD` 中（零额外配置文件，项目编号默认 `001`）。
 - **不抢对话锁**：使用 `codex queue --thread <UUID>` 投递消息，避开 Windows 下 `codex exec resume` 的 Active Writer 锁冲突（`code -32600`），Codex 桌面端保持打开即可自动接单。
 - **三层防卡死 + 默认不抢焦点**：
   1. **静默后台唤醒（默认）**：`scripts/codex_queue.ps1` 默认带 `--resume`，优先通过本地 daemon 后台拉起目标线程，**不弹出窗口、不打断当前打字**；
@@ -88,24 +89,22 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\co
 
 ---
 
-## 快速上手
+## 快速上手（一句话开箱）
 
-1. 在 **Codex 桌面端** 打开对应项目的对话，获取该对话的 **Thread UUID**。
-2. 在 **Antigravity 新对话** 中发送类似指令：
+1. 在 **Codex 桌面端** 打开对应项目的对话（保持打开即可）。
+2. 在 **Antigravity 新对话** 中直接发送：
 
 ```text
-请使用 codex-handoff 技能协作监督本项目：
-- 项目编号：001
-- Codex 对话 UUID：<填入你的对话 UUID>
-- 目标：<描述你想推进的多阶段任务或验收要求>
+帮我绑定 Codex，一起开发这个项目，目标是：<描述你的开发任务或验收要求>
 ```
 
-3. 第一次执行派单脚本 `codex_queue.ps1` 时点一次 **Always Allow**；之后 Antigravity 会自动按 `写任务单 → 登记 requested → 队列派单 → 后台 wait 唤醒 → 独立审码与跑测试 → 写 accepted` 闭环推进。
+3. Antigravity 会自动调用 `codex_queue.ps1 -ListThreads` 列出当前工作区下的 Codex 对话供你点选确认，并自动用默认项目编号 `001` 初始化并记录 `DEFAULT_THREAD`。
+4. 第一次执行派单脚本 `codex_queue.ps1` 时点一次 **Always Allow**；以后换新对话直接说 **「继续昨天的开发工作」**，一条 `resume` 即可同时取回最新进度和已绑定的 Codex 对话 UUID。
 
 ### 跨天 / 新对话一键恢复监督
 
 ```powershell
-# 一条命令获取当前项目最新状态与推荐下一步动作（next_action）
+# 一条命令获取当前项目最新状态、已绑定 thread_id 与推荐下一步动作（next_action）
 python "<WORKSPACE>\tmp\handoff\task_log.py" 001 AUTO resume
 ```
 
@@ -113,9 +112,10 @@ python "<WORKSPACE>\tmp\handoff\task_log.py" 001 AUTO resume
 ```json
 {
   "ok": true,
-  "script_version": "1.3.3",
+  "script_version": "1.4.0",
   "protocol_version": 1,
   "project": "001",
+  "thread_id": "019a0000-0000-7000-8000-000000000001",
   "job": "PROJ-P1A",
   "root_job": "PROJ-P1A",
   "stage": "done",
@@ -125,6 +125,7 @@ python "<WORKSPACE>\tmp\handoff\task_log.py" 001 AUTO resume
   "max_rework_attempts": 2,
   "auto_rework_allowed": true,
   "can_dispatch": false,
+  "auto_dispatch_allowed": false,
   "summary": "完成核心模块重构",
   "delivery_checks": "12 passed",
   "review_checks": ""
@@ -134,6 +135,9 @@ python "<WORKSPACE>\tmp\handoff\task_log.py" 001 AUTO resume
 ### 包装脚本常用参数（Windows）
 
 ```powershell
+# 列出当前工作区下可选的 Codex 桌面对话（走官方 codex app-server 只读索引，不抢锁）
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\skills\codex-handoff\scripts\codex_queue.ps1" -ListThreads -Workspace "D:\my-project"
+
 # 仅验证自动探测到的最新 codex.exe 路径（不派单）
 powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\skills\codex-handoff\scripts\codex_queue.ps1" -ResolveOnly
 
@@ -159,7 +163,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\co
 ```json
 {
   "ok": false,
-  "script_version": "1.3.3",
+  "script_version": "1.4.0",
   "protocol_version": 1,
   "error_code": "PROJECT_MISMATCH",
   "error": "独立脚本已绑定项目 001，收到 002",
@@ -192,9 +196,9 @@ codex-handoff/
 ├── README.md                    # 安装、诊断与使用说明
 ├── SKILL.md                     # Antigravity 自动加载的技能指令
 ├── scripts/
-│   ├── codex_queue.ps1          # Windows 自动探测最新 codex.exe 并安全投递的包装脚本（UTF-8 BOM）
+│   ├── codex_queue.ps1          # Windows 自动探测最新 codex.exe、列出候选对话与安全投递脚本（UTF-8 BOM）
 │   ├── doctor.ps1               # Windows 一键/分域环境与工作区版本自检脚本（UTF-8 BOM）
-│   └── task_log_template.py     # 纯标准库项目交接日志脚本模板（v1.3.3, protocol v1）
+│   └── task_log_template.py     # 纯标准库项目交接日志脚本模板（v1.4.0, protocol v1）
 └── tests/
     └── test_task_log.py         # task_log_template.py 完整回归单元测试
 ```

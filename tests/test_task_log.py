@@ -50,7 +50,8 @@ class TaskLogTemplateTests(unittest.TestCase):
         self.assertEqual(data["event_count"], 0)
         self.assertEqual(data["active_jobs"], [])
         self.assertEqual(data["protocol_version"], 1)
-        self.assertEqual(data["script_version"], "1.3.3")
+        self.assertEqual(data["script_version"], "1.4.0")
+        self.assertIsNone(data["thread_id"])
         self.assertEqual(data["open_jobs"], [])
         self.assertEqual(data["pending_review_jobs"], [])
         self.assertTrue(data["can_dispatch"])
@@ -561,6 +562,21 @@ class TaskLogTemplateTests(unittest.TestCase):
             self.run_cli("001", rw, "done", "Done", "--checks", "ok")
             self.run_cli("001", rw, "accepted", "OK", "--checks", "ok")
         self.assertEqual(self.run_cli("001", "AUTO", "resume")[1]["root_job"], prefix + "B")
+
+    def test_default_thread_binding_returned_by_probe_and_resume(self):
+        bound_uuid = "019a0000-0000-7000-8000-000000000042"
+        src = self.script.read_text(encoding="utf-8")
+        self.script.write_text(
+            src.replace('DEFAULT_THREAD = ""', f'DEFAULT_THREAD = "{bound_uuid}"', 1),
+            encoding="utf-8",
+        )
+        code, pdata, _ = self.run_cli("001", "INIT", "probe")
+        self.assertEqual(code, 0)
+        self.assertEqual(pdata["thread_id"], bound_uuid)
+
+        code, rdata, _ = self.run_cli("001", "AUTO", "resume")
+        self.assertEqual(code, 0)
+        self.assertEqual(rdata["thread_id"], bound_uuid)
 
     def test_wait_skips_reparsing_when_file_stat_unchanged_and_wakes_on_update(self):
         self.run_cli("001", "JOB-CACHE", "requested", "Check wait cache")

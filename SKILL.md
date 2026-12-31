@@ -95,12 +95,36 @@ Discover tool paths automatically on the local machine before asking the user:
 - **`<CODEX_EXE>`**: `command -v codex`
 - **`<PYTHON_EXE>`**: `<WORKSPACE>/.venv/bin/python` if present, otherwise `python3`.
 
+## Zero-Friction First-Time Setup (Interactive Thread Picker)
+
+When the user asks to bind or supervise Codex for the current project without
+providing a UUID or project ID (e.g. "帮我绑定 Codex，一起开发这个项目"):
+
+1. **Check if already bound** (sandboxed): if `<WORKSPACE>/tmp/handoff/task_log.py`
+   already exists, read `LOCAL_PROJECT` and `DEFAULT_THREAD` (or run
+   `task_log.py <PROJECT_ID> AUTO resume`). If `thread_id` is already set, confirm
+   and reuse it directly!
+2. **Discover candidate Codex threads** (`BypassSandbox: true`, read-only metadata
+   index via official `codex app-server` `thread/list` — never reads chat bodies):
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File "<SKILL_DIR>\scripts\codex_queue.ps1" -ListThreads -Workspace "<WORKSPACE>" -Json
+   ```
+3. **Ask the user to pick/confirm** (NEVER silently guess or auto-pick a thread):
+   Present the candidate titles, short UUID suffixes, and relative times (plus a
+   "Manually enter UUID" fallback) using an interactive choice prompt.
+4. **Bootstrap `<WORKSPACE>/tmp/handoff/task_log.py`**:
+   Copy [task_log_template.py](./scripts/task_log_template.py), keep default
+   `LOCAL_PROJECT = "001"` (unless the user asked for another 3-digit ID), set
+   `DEFAULT_THREAD = "<CHOSEN_UUID>"`, and verify with `probe` inside the sandbox.
+
 ## Resuming Supervision (New Chat / After Compaction)
 
 Whenever the user asks to resume an existing project (e.g. "恢复昨天的开发工作，看看 Codex 做到哪里了"), run one read-only command inside the standard sandbox:
 ```powershell
 & "<PYTHON_EXE>" -B "<WORKSPACE>\tmp\handoff\task_log.py" <PROJECT_ID> AUTO resume
 ```
+This returns BOTH the latest `job` / `stage` / `next_action` AND the bound
+`thread_id` (from `DEFAULT_THREAD`), so the user never has to paste the UUID again.
 Act directly on the returned `next_action`:
 - `"wait_or_wake"` (`requested`) → Run `wait --ack-timeout 45 --timeout 1800`; if exit `4`, wake once via `-WakeOnly` (never re-queue).
 - `"wait"` (`received` / `running`) → Resume background `wait --timeout 1800` and end turn.
@@ -113,11 +137,11 @@ Act directly on the returned `next_action`:
 
 ## Required Per-Project Inputs
 
-Only ask the user for items that cannot be inferred from the active workspace:
+All technical paths and defaults are auto-discovered; only confirm what is missing:
 
-- `<WORKSPACE>`: Active workspace root (usually already known from context, e.g. `D:\my-project`).
-- `<PROJECT_ID>`: 3-digit integer project ID (e.g. `001`, `002`; check `<WORKSPACE>/tmp/handoff/task_log.py` first if already initialized).
-- `<THREAD_UUID>`: Bound Codex Desktop conversation UUID.
+- `<WORKSPACE>`: Auto-inferred from the active workspace root.
+- `<PROJECT_ID>`: Defaults to `001` for new projects (or read `LOCAL_PROJECT` from `<WORKSPACE>/tmp/handoff/task_log.py` if already initialized).
+- `<THREAD_UUID>`: Read `DEFAULT_THREAD` from `task_log.py` if already bound; otherwise list candidates with `codex_queue.ps1 -ListThreads -Workspace "<WORKSPACE>" -Json` and ask the user to select/confirm.
 
 ## Step 0: Bootstrap a New Project (Once per Workspace)
 
@@ -125,8 +149,8 @@ If `<WORKSPACE>/tmp/handoff/task_log.py` does not exist yet:
 
 1. Copy [task_log_template.py](./scripts/task_log_template.py) to
    `<WORKSPACE>/tmp/handoff/task_log.py`.
-2. Set `LOCAL_PROJECT = '<PROJECT_ID>'` near the top of that copied file (e.g.
-   `'001'`).
+2. Keep `LOCAL_PROJECT = "001"` (or set the user's preferred 3-digit ID) and set
+   `DEFAULT_THREAD = "<THREAD_UUID>"` so future chats can resume without asking again.
 3. Ensure `<WORKSPACE>/tmp/` is NOT committed into the project's Git repo.
 4. Verify sandbox write access and log integrity without appending a record:
    ```powershell

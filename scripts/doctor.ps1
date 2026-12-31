@@ -224,6 +224,15 @@ if ($runWorkspace) {
                 $wsScriptVer = Parse-PyConst -FilePath $wsTaskLog -ConstName "SCRIPT_VERSION"
                 $wsProtoVer = Parse-PyConst -FilePath $wsTaskLog -ConstName "PROTOCOL_VERSION"
                 $wsProject = Parse-PyConst -FilePath $wsTaskLog -ConstName "LOCAL_PROJECT"
+                $wsThread = Parse-PyConst -FilePath $wsTaskLog -ConstName "DEFAULT_THREAD"
+
+                if ([string]::IsNullOrWhiteSpace($Thread) -and -not [string]::IsNullOrWhiteSpace($wsThread)) {
+                    if ($wsThread -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') {
+                        Add-Check -Id "bound_thread" -Status "pass" -Message "工作区已绑定 Codex UUID" -Detail $wsThread
+                    } else {
+                        Add-Check -Id "bound_thread" -Status "warn" -Message "工作区 DEFAULT_THREAD 非标准 UUID 格式" -Detail $wsThread
+                    }
+                }
 
                 if ($wsScriptVer -eq $tplScriptVer -and $wsProtoVer -eq $tplProtoVer) {
                     Add-Check -Id "script_version" -Status "pass" -Message ("工作区脚本版本匹配 (v" + $wsScriptVer + ", protocol v" + $wsProtoVer + ")")
