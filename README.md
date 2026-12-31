@@ -125,7 +125,7 @@ python "<WORKSPACE>\tmp\handoff\task_log.py" 001 AUTO resume
 ```json
 {
   "ok": true,
-  "script_version": "1.4.1",
+  "script_version": "1.4.2",
   "protocol_version": 1,
   "project": "001",
   "thread_id": "019a0000-0000-7000-8000-000000000001",
@@ -169,14 +169,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\co
 
 ## 状态机、退出码与结构化错误码
 
-- **合法状态流转**：`None → requested → received → running (可选) → done → accepted | changes | cancelled`（活跃状态均可转 `failed` / `cancelled`；`done → cancelled` 作为用户显式跳过验收的出口）。
-- **强约束**：同一项目内存在活跃或待复核任务（`requested` / `received` / `running` / `done`）时，`probe`、`doctor`、`resume` 与 `requested` 统一判定 `can_dispatch: false` 并拒绝新登记（`ACTIVE_JOB_EXISTS`）；写入 `done` 与 `accepted` 均须提供非空 `--checks`（否则报 `MISSING_CHECKS`）；加载 `progress.jsonl` 时会全量校验必填字段类型、任务起始与状态机流转合法性及 `done` 校验字段，异常统一返回 `LOG_CORRUPTED`（退出码 `3`）；`HANDOFF.md` 同时保留 `requested` 阶段的原始需求与原始验收标准（`--checks`）。
+- **合法状态流转**：`None → requested → received → running (可选) ⇄ blocked (可选) → done → accepted | changes | cancelled`（活跃状态均可转 `failed` / `cancelled`；`done → cancelled` 作为用户显式跳过验收的出口）。
+- **强约束**：同一项目内存在活跃或待复核任务（`requested` / `received` / `running` / `blocked` / `done`）时，`probe`、`doctor`、`resume` 与 `requested` 统一判定 `can_dispatch: false` 并拒绝新登记（`ACTIVE_JOB_EXISTS`）；写入 `done` 与 `accepted` 均须提供非空 `--checks`（否则报 `MISSING_CHECKS`）；加载 `progress.jsonl` 时会全量校验必填字段类型、任务起始与状态机流转合法性及 `done` 校验字段，异常统一返回 `LOG_CORRUPTED`（退出码 `3`）；`HANDOFF.md` 同时保留 `requested` 阶段的原始需求与原始验收标准（`--checks`）。
 - **结构化错误示例**：
 
 ```json
 {
   "ok": false,
-  "script_version": "1.4.1",
+  "script_version": "1.4.2",
   "protocol_version": 1,
   "error_code": "PROJECT_MISMATCH",
   "error": "独立脚本已绑定项目 001，收到 002",
@@ -198,6 +198,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\co
 | `2` | `WAIT_TIMEOUT` | 仅表示已接单后达到 `--timeout` 总超时 | 检查 Codex 进度，勿盲目重派 |
 | `3` | `PROJECT_MISMATCH` / `JOB_NOT_FOUND` / `LOG_CORRUPTED` / `PERMISSION_DENIED` / `INVALID_ARGUMENT` / `INVALID_TRANSITION` / `ACTIVE_JOB_EXISTS` / `MISSING_CHECKS` | 参数错误、项目不匹配、等待不存在任务、日志字段/状态流转损坏、权限不足或状态机冲突 | 按 `error_code` 精确排查，绝不与超时混淆 |
 | `4` | `ACK_TIMEOUT` | 仅表示仍停在 `requested` 且超过 `--ack-timeout` | 执行 `-WakeOnly` 唤醒线程，切勿重复派单 |
+| `5` | `TASK_BLOCKED` (`blocked`) | Codex 遇到冲突或需人工决策而主动暂停 | 立即把阻塞问题转告用户，解阻后继续 `wait`（无需重开任务） |
 
 ---
 
@@ -213,7 +214,7 @@ codex-handoff/
 ├── scripts/
 │   ├── codex_queue.ps1          # Windows 自动探测最新 codex.exe、列出候选对话与安全投递脚本（UTF-8 BOM）
 │   ├── doctor.ps1               # Windows 一键/分域环境与工作区版本自检脚本（UTF-8 BOM）
-│   └── task_log_template.py     # 纯标准库项目交接日志脚本模板（v1.4.1, protocol v1）
+│   └── task_log_template.py     # 纯标准库项目交接日志脚本模板（v1.4.2, protocol v1）
 └── tests/
     └── test_task_log.py         # task_log_template.py 完整回归单元测试
 ```

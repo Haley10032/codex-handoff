@@ -105,6 +105,25 @@ function Read-BoundThread {
     return $null
 }
 
+function Read-PendingJobId {
+    param([string]$WsClean)
+    $logFile = Join-Path $WsClean "tmp\handoff\progress.jsonl"
+    if (-not (Test-Path -LiteralPath $logFile -PathType Leaf)) { return $null }
+    try {
+        $lines = [System.IO.File]::ReadAllLines($logFile, [System.Text.Encoding]::UTF8)
+        for ($idx = $lines.Length - 1; $idx -ge 0; $idx--) {
+            if (-not [string]::IsNullOrWhiteSpace($lines[$idx])) {
+                $last = $lines[$idx] | ConvertFrom-Json
+                if ($last -and $last.stage -eq "requested" -and $last.job) {
+                    return [string]$last.job
+                }
+                break
+            }
+        }
+    } catch {}
+    return $null
+}
+
 function Invoke-ListThreads {
     param([string]$CodexPath, [string]$CwdFilter, [int]$MaxItems, [bool]$AsJson, [bool]$SkipPreview)
 
@@ -131,7 +150,7 @@ function Invoke-ListThreads {
             jsonrpc = "2.0"
             id      = 1
             method  = "initialize"
-            params  = @{ clientInfo = @{ name = "codex-handoff"; version = "1.4.1" } }
+            params  = @{ clientInfo = @{ name = "codex-handoff"; version = "1.4.2" } }
         } | ConvertTo-Json -Depth 5 -Compress
 
         $initedNote = '{"jsonrpc":"2.0","method":"initialized"}'
@@ -175,9 +194,12 @@ function Invoke-ListThreads {
         }
         if ($null -eq $resp) { throw "Timed out waiting for codex app-server thread/list response." }
         if ($resp.error) { throw ("codex app-server error: " + ($resp.error | ConvertTo-Json -Compress)) }
+        if (-not $resp.result -or ((-not ($resp.result.PSObject.Properties.Name -contains "data")) -and (-not ($resp.result.PSObject.Properties.Name -contains "threads")))) {
+            throw "Unexpected codex app-server thread/list response: missing data/threads field."
+        }
 
-        $rawList = if ($resp.result -and $resp.result.data) { @($resp.result.data) }
-                   elseif ($resp.result -and $resp.result.threads) { @($resp.result.threads) }
+        $rawList = if ($resp.result.PSObject.Properties.Name -contains "data" -and $null -ne $resp.result.data) { @($resp.result.data) }
+                   elseif ($resp.result.PSObject.Properties.Name -contains "threads" -and $null -ne $resp.result.threads) { @($resp.result.threads) }
                    else { @() }
 
         $idx = 0
@@ -293,7 +315,12 @@ if ([string]::IsNullOrWhiteSpace($Message)) {
     if (-not (Test-Path -LiteralPath $taskFile -PathType Leaf)) {
         throw "Task brief not found: $taskFile (write tmp\current_task.md before queuing, or pass -Message explicitly)."
     }
-    $Message = "请读取 $taskFile 并按其中指定的任务号与 task_log.py 流程执行，完成后回报 done。"
+    $pendingJob = Read-PendingJobId -WsClean $wsClean
+    if ($pendingJob) {
+        $Message = "请执行任务 $pendingJob（读取 $taskFile 并按其中 task_log.py 流程执行，完成后回报 done；如遇需求冲突或需人工决策请先回报 blocked）。如果当前任务书中的任务号不是 $pendingJob，或该任务已取消/完成，请立即停止不要执行。"
+    } else {
+        $Message = "请读取 $taskFile 并按其中指定的任务号与 task_log.py 流程执行，完成后回报 done（如遇需求冲突或需人工决策请先回报 blocked）。"
+    }
 }
 
 $queueArgs = @("queue", "--thread", $Thread, "--message", $Message)

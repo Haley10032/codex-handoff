@@ -2,6 +2,18 @@
 
 All notable changes to `codex-handoff` are documented in this file.
 
+## [v1.4.2-beta] - 2027-01-01
+
+### Added
+- **`blocked` stage & instant wakeup (exit code `5` / `TASK_BLOCKED`)**: When Codex pauses due to a spec conflict or missing user decision, it can log `blocked "<reason>"` so `wait` wakes Antigravity immediately (instead of waiting until `--timeout`) and `resume` reports `next_action: "unblock"` with `can_dispatch: false`. Once unblocked, Codex transitions directly back via `blocked → running | done`.
+
+### Fixed
+- **Stale queue guard in `codex_queue.ps1`**: Automatically embeds the current `requested` job ID into the default queued message (without changing the fixed command line shape) so delayed messages from cancelled jobs do not execute a newer `current_task.md`.
+- **`doctor.ps1` vs dispatch consistency**: Fail explicitly when `-Thread` is passed and disagrees with the workspace's bound `DEFAULT_THREAD`.
+- **`-ListThreads` response validation**: Raise an error instead of silently returning 0 threads when `codex app-server` returns a malformed `thread/list` payload lacking `data`/`threads`.
+
+---
+
 ## [v1.4.1-beta] - 2027-01-01
 
 ### Fixed

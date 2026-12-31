@@ -50,7 +50,7 @@ class TaskLogTemplateTests(unittest.TestCase):
         self.assertEqual(data["event_count"], 0)
         self.assertEqual(data["active_jobs"], [])
         self.assertEqual(data["protocol_version"], 1)
-        self.assertEqual(data["script_version"], "1.4.1")
+        self.assertEqual(data["script_version"], "1.4.2")
         self.assertIsNone(data["thread_id"])
         self.assertEqual(data["open_jobs"], [])
         self.assertEqual(data["pending_review_jobs"], [])
@@ -601,6 +601,38 @@ class TaskLogTemplateTests(unittest.TestCase):
         arch = self.handoff_dir / rows[0]["task_archive"]
         self.assertTrue(arch.exists())
         self.assertEqual(arch.read_text(encoding="utf-8"), "important brief")
+
+    def test_blocked_stage_wakes_wait_immediately_and_resumes_cleanly(self):
+        self.run_cli("001", "JOB-BLK", "requested", "Run check", "--checks", "check passes")
+        self.run_cli("001", "JOB-BLK", "received", "Inspecting")
+        code, bdata, _ = self.run_cli("001", "JOB-BLK", "blocked", "Spec conflict: option 1 vs option 2")
+        self.assertEqual(code, 0)
+        self.assertEqual(bdata["stage"], "blocked")
+
+        # wait must wake immediately with exit code 5 (TASK_BLOCKED), NOT wait until timeout.
+        code, wdata, _ = self.run_cli("001", "JOB-BLK", "wait", "--timeout", "30", "--ack-timeout", "5")
+        self.assertEqual(code, 5)
+        self.assertFalse(wdata["ok"])
+        self.assertEqual(wdata["error_code"], "TASK_BLOCKED")
+        self.assertTrue(wdata["blocked"])
+        self.assertTrue(wdata["retryable"])
+
+        # resume reports next_action=unblock and blocks new dispatches.
+        code, rdata, _ = self.run_cli("001", "AUTO", "resume")
+        self.assertEqual(code, 0)
+        self.assertEqual(rdata["stage"], "blocked")
+        self.assertEqual(rdata["next_action"], "unblock")
+        self.assertFalse(rdata["can_dispatch"])
+        self.assertFalse(rdata["auto_dispatch_allowed"])
+
+        # After user resolves conflict, Codex resumes directly via blocked -> running -> done.
+        code, _, _ = self.run_cli("001", "JOB-BLK", "running", "User chose option 2, continuing")
+        self.assertEqual(code, 0)
+        code, _, _ = self.run_cli("001", "JOB-BLK", "done", "Finished with option 2", "--checks", "all green")
+        self.assertEqual(code, 0)
+        code, wdone, _ = self.run_cli("001", "JOB-BLK", "wait", "--timeout", "1")
+        self.assertEqual(code, 0)
+        self.assertEqual(wdone["stage"], "done")
 
     def test_wait_skips_reparsing_when_file_stat_unchanged_and_wakes_on_update(self):
         self.run_cli("001", "JOB-CACHE", "requested", "Check wait cache")

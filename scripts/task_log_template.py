@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 
-SCRIPT_VERSION = "1.4.1"
+SCRIPT_VERSION = "1.4.2"
 PROTOCOL_VERSION = 1
 MAX_REWORK_ATTEMPTS = 2
 
@@ -30,19 +30,21 @@ LABEL = {
     "requested": "待接单",
     "received": "已接单",
     "running": "进行中",
+    "blocked": "已阻塞，待确认",
     "done": "已交付，待复核",
     "failed": "执行失败",
     "cancelled": "已取消",
     "accepted": "复核通过",
     "changes": "需修改",
 }
-ACTIVE = {"requested", "received", "running"}
-OPEN = {"requested", "received", "running", "done"}
+ACTIVE = {"requested", "received", "running", "blocked"}
+OPEN = {"requested", "received", "running", "blocked", "done"}
 NEXT = {
     None: {"requested"},
     "requested": {"received", "cancelled", "failed"},
-    "received": {"running", "done", "failed", "cancelled"},
-    "running": {"running", "done", "failed", "cancelled"},
+    "received": {"running", "blocked", "done", "failed", "cancelled"},
+    "running": {"running", "blocked", "done", "failed", "cancelled"},
+    "blocked": {"running", "blocked", "done", "failed", "cancelled"},
     "done": {"accepted", "changes", "cancelled"},
 }
 TERMINAL_ERROR_CODE = {
@@ -54,6 +56,7 @@ RESUME_NEXT_ACTION = {
     "requested": "wait_or_wake",
     "received": "wait",
     "running": "wait",
+    "blocked": "unblock",
     "done": "review",
     "accepted": "dispatch_next",
     "changes": "rework",
@@ -643,6 +646,17 @@ def wait(folder: Path, job: str, project: str, timeout: float = 1800, interval: 
             )
         if stage in ("done", "accepted"):
             return result, 0
+        if stage == "blocked":
+            return (
+                dict(
+                    result,
+                    ok=False,
+                    error_code="TASK_BLOCKED",
+                    retryable=True,
+                    blocked=True,
+                ),
+                5,
+            )
         if stage in TERMINAL_ERROR_CODE:
             return (
                 dict(

@@ -226,11 +226,17 @@ if ($runWorkspace) {
                 $wsProject = Parse-PyConst -FilePath $wsTaskLog -ConstName "LOCAL_PROJECT"
                 $wsThread = Parse-PyConst -FilePath $wsTaskLog -ConstName "DEFAULT_THREAD"
 
-                if ([string]::IsNullOrWhiteSpace($Thread) -and -not [string]::IsNullOrWhiteSpace($wsThread)) {
-                    if ($wsThread -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') {
-                        Add-Check -Id "bound_thread" -Status "pass" -Message "工作区已绑定 Codex UUID" -Detail $wsThread
+                if (-not [string]::IsNullOrWhiteSpace($wsThread)) {
+                    if ([string]::IsNullOrWhiteSpace($Thread)) {
+                        if ($wsThread -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') {
+                            Add-Check -Id "bound_thread" -Status "pass" -Message "工作区已绑定 Codex UUID" -Detail $wsThread
+                        } else {
+                            Add-Check -Id "bound_thread" -Status "warn" -Message "工作区 DEFAULT_THREAD 非标准 UUID 格式" -Detail $wsThread
+                        }
+                    } elseif ($Thread -ne $wsThread) {
+                        Add-Check -Id "bound_thread" -Status "fail" -Message "传入的 -Thread 与工作区已绑定的 DEFAULT_THREAD 不一致" -Detail ("传入: " + $Thread + " / 已绑定: " + $wsThread)
                     } else {
-                        Add-Check -Id "bound_thread" -Status "warn" -Message "工作区 DEFAULT_THREAD 非标准 UUID 格式" -Detail $wsThread
+                        Add-Check -Id "bound_thread" -Status "pass" -Message "传入的 -Thread 与工作区绑定一致" -Detail $wsThread
                     }
                 }
 

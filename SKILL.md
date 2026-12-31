@@ -130,6 +130,7 @@ This returns BOTH the latest `job` / `stage` / `next_action` AND the bound
 Act directly on the returned `next_action`:
 - `"wait_or_wake"` (`requested`) → Run `wait --ack-timeout 45 --timeout 1800`; if exit `4`, wake once via `-WakeOnly` (never re-queue).
 - `"wait"` (`received` / `running`) → Resume background `wait --timeout 1800` and end turn.
+- `"unblock"` (`blocked`) → Codex paused on a conflict or decision; relay `summary` to the user immediately and wait for user decision (do NOT re-queue a new job; once resolved, Codex logs `running` / `done`).
 - `"review"` (`done`) → Run independent verification (inspect changes + run tests), then record `accepted` or `changes` (or `cancelled` if the user explicitly asks to skip review).
 - `"dispatch_next"` (`accepted` / `empty`) → Do **NOT** re-verify the accepted job; if all user-approved phases are complete, stop and report to the user (never invent extra unrequested milestones).
 - `"rework"` (`changes`, `auto_rework_allowed: true`) → Dispatch the rework job using `suggested_rework_job` (e.g. `<ROOT_JOB>-FIX1`, `<ROOT_JOB>-FIX2` — never nest `-FIX1-FIX1`).
@@ -173,7 +174,8 @@ Repeat for each milestone `<JOB_ID>` (alphanumeric/`-`/`_`, max 64 chars, e.g.
 ### 1. Overwrite `<WORKSPACE>/tmp/current_task.md`
 Include:
 - Project ID, `<JOB_ID>`, repo path, and exact `task_log.py` commands Codex
-  must run on start (`received`) and finish (`done --files ... --checks ... --risks ...`);
+  must run on start (`received`), if blocked (`blocked "<conflict or question>"`
+  before prompting the user), and on finish (`done --files ... --checks ... --risks ...`);
 - Clear scope, acceptance tests, and explicit Git discipline (default: **do not
   `git commit` or `git push`** during intermediate rounds; sync only after final
   acceptance);
@@ -223,6 +225,7 @@ Always inspect the exit code, `stage`, and structured JSON (`ok`, `error_code`, 
   powershell -NoProfile -ExecutionPolicy Bypass -File "<SKILL_DIR>\scripts\codex_queue.ps1" -WakeOnly -Thread <THREAD_UUID>
   ```
   (`BypassSandbox: true`, opens `codex://threads/<THREAD_UUID>` without queuing a duplicate message), then resume `task_log.py ... wait --ack-timeout 45 --timeout 1800` (if it still times out a second time, pause and notify the user).
+- `5` (`error_code: TASK_BLOCKED`, `stage: "blocked"`) → Codex paused because of a spec conflict or missing user decision. Relay the `text` summary to the user immediately so they can answer Codex (or clarify the spec), then resume `wait` once unblocked.
 - `1` with `stage: "changes"` (`CHANGES_REQUESTED`) → Check `status` / `progress.jsonl` to see whether a follow-up rework job (e.g. `<JOB_ID>-FIX1`) already exists before registering a new one.
 - `1` with `stage: "cancelled"` (`TASK_CANCELLED`) → Stay stopped; do not auto-restart unless the user explicitly asks.
 - `1` with `stage: "failed"` (`TASK_FAILED`) → Inspect failure summary/logs and report clearly to the user before deciding whether to retry.
@@ -242,9 +245,11 @@ Always inspect the exit code, `stage`, and structured JSON (`ok`, `error_code`, 
   Use flat rework naming `<ROOT_JOB>-FIX1`, `<ROOT_JOB>-FIX2` (see `suggested_rework_job` from `resume`; never nest `-FIX1-FIX1`). After 2 failed rework attempts (`rework_attempts >= 2`, `next_action: "pause_for_user"`), pause and report to the user.
 - **Cancelling an in-progress job**: Because `codex queue` cannot kill a running Codex turn, ask the user to click Stop in Codex Desktop first before recording `cancelled`.
 
+- **Re-binding `DEFAULT_THREAD`**: Do not change `DEFAULT_THREAD` while an open job (`requested`/`received`/`running`/`blocked`/`done`) is still in progress.
+
 ## State Machine & Useful Commands
 
-- Valid transitions: `None → requested → received → running (optional) → done → accepted | changes | cancelled` (active states may also transition to `failed` / `cancelled`; `done → cancelled` lets the user explicitly skip review).
+- Valid transitions: `None → requested → received → running (optional) ⇄ blocked (optional) → done → accepted | changes | cancelled` (active states may also transition to `failed` / `cancelled`; `done → cancelled` lets the user explicitly skip review).
 - Both `done` and `accepted` require non-empty `--checks`.
 - Inspect state: `task_log.py <PROJECT_ID> <JOB_ID> status`
 - One-command resume snapshot: `task_log.py <PROJECT_ID> AUTO resume`

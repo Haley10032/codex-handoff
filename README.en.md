@@ -117,7 +117,7 @@ python "D:\my-project\tmp\handoff\task_log.py" 001 AUTO resume
 
 ## State Machine & Exit Codes
 
-- **Valid transitions**: `None → requested → received → running (optional) → done → accepted | changes | cancelled` (active states may also transition to `failed` / `cancelled`; `done → cancelled` lets the user explicitly skip review).
+- **Valid transitions**: `None → requested → received → running (optional) ⇄ blocked (optional) → done → accepted | changes | cancelled` (active states may also transition to `failed` / `cancelled`; `done → cancelled` lets the user explicitly skip review).
 - **Exit codes & recovery**:
 
 | Exit Code | `stage` / `error_code` | Meaning | Recommended Action |
@@ -128,6 +128,7 @@ python "D:\my-project\tmp\handoff\task_log.py" 001 AUTO resume
 | `2` | `WAIT_TIMEOUT` | Overall `--timeout` exceeded after ack | Inspect Codex progress before deciding whether to keep waiting |
 | `3` | `PROJECT_MISMATCH` / `JOB_NOT_FOUND` / `LOG_CORRUPTED` / `PERMISSION_DENIED` / `INVALID_ARGUMENT` / `INVALID_TRANSITION` / `ACTIVE_JOB_EXISTS` / `MISSING_CHECKS` / `TASK_FILE_NOT_FOUND` | Validation, lock, integrity, or state-machine error | Inspect exact `error_code`; never confuse with timeouts |
 | `4` | `ACK_TIMEOUT` | Still `requested` after `--ack-timeout` | Run `codex_queue.ps1 -WakeOnly -Thread <UUID>` once — never re-queue |
+| `5` | `TASK_BLOCKED` (`blocked`) | Codex paused on a spec conflict or user decision | Immediately relay the question to the user; resume `wait` once unblocked |
 
 ---
 
@@ -143,7 +144,7 @@ codex-handoff/
 ├── scripts/
 │   ├── codex_queue.ps1          # Windows version-proof Codex resolver, -ListThreads & queue wrapper (UTF-8 BOM)
 │   ├── doctor.ps1               # Windows privilege-isolated environment & workspace diagnostics (UTF-8 BOM)
-│   └── task_log_template.py     # Pure-stdlib workspace handoff journal (v1.4.1, protocol v1)
+│   └── task_log_template.py     # Pure-stdlib workspace handoff journal (v1.4.2, protocol v1)
 └── tests/
     └── test_task_log.py         # Offline regression unit test suite
 ```
