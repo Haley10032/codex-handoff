@@ -32,11 +32,13 @@ authorized.
    Put all round-specific details in `<WORKSPACE>/tmp/current_task.md` and run
    the exact same wrapper command every round so the user's "Always Allow"
    approval persists even after Codex Desktop auto-updates.
-4. **Minimize `BypassSandbox: true`.**
-   Only the single dispatch command (or `doctor.ps1` when probing `codex.exe`)
-   needs `BypassSandbox: true`. Run all `task_log.py` commands and local tests
-   inside the standard sandbox (`BypassSandbox: false`). Never chain dispatch
-   with other commands.
+4. **Minimize `BypassSandbox: true` (strict privilege boundary).**
+   Only Codex-host operations (`codex_queue.ps1` and `doctor.ps1 -Scope codex`)
+   need `BypassSandbox: true`. **NEVER pass `-Workspace` to `doctor.ps1` while
+   running with `BypassSandbox: true`** — workspace executables (`.venv\python.exe`
+   and `tmp\handoff\task_log.py`) MUST always run inside the standard sandbox
+   (`BypassSandbox: false`) via `doctor.ps1 -Scope workspace -Workspace "<WORKSPACE>"`.
+   Never chain dispatch with other commands.
 5. **Never poll while waiting.**
    Launch `task_log.py ... wait --ack-timeout 45 --timeout 1800` as a background
    command (`WaitMsBeforeAsync: 500`, `NotificationTimeoutSeconds: 1810`),
@@ -54,15 +56,20 @@ authorized.
 Discover tool paths automatically on the local machine before asking the user:
 
 ### Windows (PowerShell 5.1)
-- **One-Click Environment Diagnostics (`doctor.ps1`)**:
-  [doctor.ps1](./scripts/doctor.ps1) verifies Codex CLI discovery, `codex queue`
-  + `--resume` support, `codex://` protocol registration, Python 3.10+ runtime,
-  UUID format, workspace `task_log.py` version drift (`SCRIPT_VERSION` /
-  `PROTOCOL_VERSION`), log integrity, and active-job state:
-  ```powershell
-  powershell -NoProfile -ExecutionPolicy Bypass -File "<SKILL_DIR>\scripts\doctor.ps1" -Workspace "<WORKSPACE>" -Thread <THREAD_UUID>
-  ```
-  *(Pass `-Json` for machine-readable output.)*
+- **Two-Step Privilege-Isolated Diagnostics (`doctor.ps1`)**:
+  [doctor.ps1](./scripts/doctor.ps1) supports `-Scope codex | workspace | all`
+  (plus `-Json` returning `environment_ready`, `log_integrity`, and `can_dispatch`).
+  When invoked by an agent, ALWAYS split into two commands so workspace binaries
+  never run outside the sandbox:
+  1. **Codex host check (`BypassSandbox: true`, never pass `-Workspace`)**:
+     ```powershell
+     powershell -NoProfile -ExecutionPolicy Bypass -File "<SKILL_DIR>\scripts\doctor.ps1" -Scope codex
+     ```
+  2. **Workspace check (`BypassSandbox: false`, inside standard sandbox)**:
+     ```powershell
+     powershell -NoProfile -ExecutionPolicy Bypass -File "<SKILL_DIR>\scripts\doctor.ps1" -Scope workspace -Workspace "<WORKSPACE>" -Thread <THREAD_UUID>
+     ```
+  *(End users running manually in their own PowerShell terminal may use the default `-Scope all`.)*
 - **Version-Proof Codex Dispatch Wrapper (Recommended)**:
   [codex_queue.ps1](./scripts/codex_queue.ps1) resolves the latest installed
   `OpenAI.Codex` package via `Get-AppxPackage` (semantic version sort), falling
@@ -159,20 +166,20 @@ Run with `WaitMsBeforeAsync: 500` and `NotificationTimeoutSeconds: 1810`:
 Tell the user the task was queued and stop calling tools until the background
 task notification arrives.
 
-### 5. Independently Verify Upon Wakeup
-Always inspect both the exit code and structured JSON (`ok`, `error_code`, `retryable`):
-- `0` (`ok: true`, `stage: done|accepted`) → proceed to independent verification;
+### 5. Independently Verify Upon Wakeup (and Recovery After Compaction/Restart)
+Always inspect the exit code, `stage`, and structured JSON (`ok`, `error_code`, `retryable`):
+- `0` with `stage: "done"` → **Start independent verification**: read key changed files, check for redline violations, run the full test suite yourself in the standard sandbox, then proceed to Step 6 (`accepted` or `changes`).
+- `0` with `stage: "accepted"` → **Already accepted (recovery case)**: do **NOT** re-run the test suite or attempt to write `accepted` again (that would fail with `INVALID_TRANSITION`). Read the existing `delivery` and acceptance record, and proceed directly to the next milestone.
 - `4` (`error_code: ACK_TIMEOUT`, `retryable: true`) → **DO NOT re-queue!** On Windows, automatically wake the thread in Codex Desktop once using:
   ```powershell
   powershell -NoProfile -ExecutionPolicy Bypass -File "<SKILL_DIR>\scripts\codex_queue.ps1" -WakeOnly -Thread <THREAD_UUID>
   ```
-  (`BypassSandbox: true`, opens `codex://threads/<THREAD_UUID>` without queuing a duplicate message), then resume `task_log.py ... wait --ack-timeout 45 --timeout 1800` (if it still times out a second time, pause and notify the user);
-- `1` (`TASK_FAILED` / `TASK_CANCELLED` / `CHANGES_REQUESTED`) → inspect failure or dispatch a fix job;
-- `2` (`WAIT_TIMEOUT`, `retryable: true`) → Codex accepted the job but exceeded overall `--timeout`; inspect progress before deciding whether to keep waiting;
+  (`BypassSandbox: true`, opens `codex://threads/<THREAD_UUID>` without queuing a duplicate message), then resume `task_log.py ... wait --ack-timeout 45 --timeout 1800` (if it still times out a second time, pause and notify the user).
+- `1` with `stage: "changes"` (`CHANGES_REQUESTED`) → Check `status` / `progress.jsonl` to see whether a follow-up rework job (e.g. `<JOB_ID>-FIX1`) already exists before registering a new one.
+- `1` with `stage: "cancelled"` (`TASK_CANCELLED`) → Stay stopped; do not auto-restart unless the user explicitly asks.
+- `1` with `stage: "failed"` (`TASK_FAILED`) → Inspect failure summary/logs and report clearly to the user before deciding whether to retry.
+- `2` (`WAIT_TIMEOUT`, `retryable: true`) → Codex accepted the job but exceeded overall `--timeout`; inspect progress before deciding whether to keep waiting.
 - `3` (`PROJECT_MISMATCH`, `JOB_NOT_FOUND`, `LOG_CORRUPTED`, `PERMISSION_DENIED`, `INVALID_ARGUMENT`, `INVALID_TRANSITION`, `ACTIVE_JOB_EXISTS`, `MISSING_CHECKS`) → stop and handle the exact `error_code` directly (never confuse with timeout or ack-timeout).
-
-Read key changed files, check for redline violations, and run the full test
-suite yourself in the standard sandbox.
 
 ### 6. Record Outcome & Advance (Sandboxed)
 - **Pass**:

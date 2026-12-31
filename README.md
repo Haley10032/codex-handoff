@@ -72,13 +72,16 @@ git clone https://github.com/Haley10032/codex-handoff.git ~/.gemini/config/skill
 安装完成后（或老项目升级 Skill 后），建议在 Windows PowerShell 运行一次环境诊断：
 
 ```powershell
-# 基础环境检查（Codex CLI / queue --resume / codex:// 协议 / Python 3.10+）
-powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\skills\codex-handoff\scripts\doctor.ps1"
-
-# 指定项目工作区与对话 UUID 做全量检查（含脚本版本校验、目录可写性、日志完整性、活跃任务）
+# 个人终端一键全量检查（默认 -Scope all）
 powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\skills\codex-handoff\scripts\doctor.ps1" -Workspace "D:\my-project" -Thread <UUID>
 
-# 机器可读 JSON 输出（供 Agent 或脚本集成）
+# 权限隔离拆分检查（Agent / 沙箱协作推荐：避免在沙箱外执行工作区内脚本）
+# 1) 仅检查 Codex CLI、codex queue --resume 与 codex:// 协议（禁止传 -Workspace）
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\skills\codex-handoff\scripts\doctor.ps1" -Scope codex
+# 2) 在普通沙箱内检查 Python 3.10+、工作区脚本版本、目录可写、日志完整与活跃任务
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\skills\codex-handoff\scripts\doctor.ps1" -Scope workspace -Workspace "D:\my-project" -Thread <UUID>
+
+# 机器可读 JSON 输出（顶层包含 environment_ready / log_integrity / can_dispatch）
 ... -Json
 ```
 
@@ -120,13 +123,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\co
 ## 状态机、退出码与结构化错误码
 
 - **合法状态流转**：`None → requested → received → running (可选) → done → accepted | changes`（活跃状态均可转 `failed` / `cancelled`）。
-- **强约束**：同一项目内存在活跃任务时自动拒绝新登记（`ACTIVE_JOB_EXISTS`）；写入 `done` 时必须提供非空 `--checks`（否则报 `MISSING_CHECKS`）；`probe` 同时检查目录可写性与 `progress.jsonl` 日志完整性。
+- **强约束**：同一项目内存在活跃任务时自动拒绝新登记（`ACTIVE_JOB_EXISTS`）；写入 `done` 时必须提供非空 `--checks`（否则报 `MISSING_CHECKS`）；加载 `progress.jsonl` 时会全量校验必填字段、任务起始与状态机流转合法性、`done` 校验字段及无并发活跃冲突，异常统一返回 `LOG_CORRUPTED`（退出码 `3`）；`HANDOFF.md` 同时保留 `requested` 阶段的原始需求与原始验收标准（`--checks`）。
 - **结构化错误示例**：
 
 ```json
 {
   "ok": false,
-  "script_version": "1.1.0",
+  "script_version": "1.2.0",
   "protocol_version": 1,
   "error_code": "PROJECT_MISMATCH",
   "error": "独立脚本已绑定项目 001，收到 002",
@@ -136,14 +139,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\co
 }
 ```
 
-- **退出码与 `error_code` 对照表**：
+- **退出码与状态恢复对照表**：
 
-| 退出码 | `error_code` | 含义 | 推荐动作 |
+| 退出码 | `stage` / `error_code` | 含义 | 推荐动作 |
 |---|---|---|---|
-| `0` | —（`ok: true`） | 操作成功 / 任务已 `done` 或 `accepted` | 开始独立代码审查与测试验收 |
-| `1` | `TASK_FAILED` / `TASK_CANCELLED` / `CHANGES_REQUESTED` | 任务失败、取消或要求修改 | 排查原因或派修复单 |
+| `0` | `stage: done`（`ok: true`） | 任务已交付 | 开始独立代码审查与测试验收，完成后写 `accepted` 或 `changes` |
+| `0` | `stage: accepted`（`ok: true`） | 任务已验收（重启/压缩恢复场景） | 直接读取已有验收结论并推进下一阶段，**切勿重复验收或重写 `accepted`** |
+| `1` | `CHANGES_REQUESTED` (`changes`) | 之前已退回修改 | 先检查是否已建立返工单（如 `-FIX1`），再决定是否派新单 |
+| `1` | `TASK_CANCELLED` (`cancelled`) | 任务已取消 | 保持停止，除非用户明确要求重启 |
+| `1` | `TASK_FAILED` (`failed`) | 任务执行失败 | 汇报失败原因与日志，确认下一步 |
 | `2` | `WAIT_TIMEOUT` | 仅表示已接单后达到 `--timeout` 总超时 | 检查 Codex 进度，勿盲目重派 |
-| `3` | `PROJECT_MISMATCH` / `JOB_NOT_FOUND` / `LOG_CORRUPTED` / `PERMISSION_DENIED` / `INVALID_ARGUMENT` / `INVALID_TRANSITION` / `ACTIVE_JOB_EXISTS` / `MISSING_CHECKS` | 参数错误、项目不匹配、等待不存在任务、日志损坏、权限不足或状态机冲突 | 按 `error_code` 精确排查，绝不与超时混淆 |
+| `3` | `PROJECT_MISMATCH` / `JOB_NOT_FOUND` / `LOG_CORRUPTED` / `PERMISSION_DENIED` / `INVALID_ARGUMENT` / `INVALID_TRANSITION` / `ACTIVE_JOB_EXISTS` / `MISSING_CHECKS` | 参数错误、项目不匹配、等待不存在任务、日志字段/状态流转损坏、权限不足或状态机冲突 | 按 `error_code` 精确排查，绝不与超时混淆 |
 | `4` | `ACK_TIMEOUT` | 仅表示仍停在 `requested` 且超过 `--ack-timeout` | 执行 `-WakeOnly` 唤醒线程，切勿重复派单 |
 
 ---
@@ -157,8 +163,8 @@ codex-handoff/
 ├── SKILL.md                     # Antigravity 自动加载的技能指令
 ├── scripts/
 │   ├── codex_queue.ps1          # Windows 自动探测最新 codex.exe 并安全投递的包装脚本（UTF-8 BOM）
-│   ├── doctor.ps1               # Windows 一键环境与工作区版本自检脚本（UTF-8 BOM）
-│   └── task_log_template.py     # 纯标准库项目交接日志脚本模板（v1.1.0, protocol v1）
+│   ├── doctor.ps1               # Windows 一键/分域环境与工作区版本自检脚本（UTF-8 BOM）
+│   └── task_log_template.py     # 纯标准库项目交接日志脚本模板（v1.2.0, protocol v1）
 └── tests/
     └── test_task_log.py         # task_log_template.py 完整回归单元测试
 ```

@@ -16,10 +16,11 @@ import sys
 import tempfile
 import time
 
-SCRIPT_VERSION = "1.1.0"
+SCRIPT_VERSION = "1.2.0"
 PROTOCOL_VERSION = 1
 
 LOCAL_PROJECT = "001"  # Change to your 3-digit project ID when copying to a project.
+JOB_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 LABEL = {
     "requested": "待接单",
     "received": "已接单",
@@ -131,6 +132,16 @@ def writer(folder: Path):
         yield
 
 
+def _valid_iso_timestamp(value) -> bool:
+    if not isinstance(value, str) or len(value.strip()) < 19:
+        return False
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
 def events(folder: Path, project: str | None = None):
     file = folder / "progress.jsonl"
     if not file.exists():
@@ -144,6 +155,7 @@ def events(folder: Path, project: str | None = None):
             file=str(file),
         )
     rows = []
+    latest: dict[str, str] = {}
     expected_project = project or LOCAL_PROJECT
     for index, line in enumerate(data.splitlines(), 1):
         try:
@@ -155,19 +167,75 @@ def events(folder: Path, project: str | None = None):
                 line=index,
                 file=str(file),
             ) from exc
-        if (
-            not isinstance(row, dict)
-            or row.get("project") != expected_project
-            or row.get("seq") != index
-            or row.get("stage") not in LABEL
-            or not isinstance(row.get("job"), str)
-        ):
+        if not isinstance(row, dict):
             raise HandoffError(
                 "LOG_CORRUPTED",
-                f"日志第 {index} 行项目、序号或状态异常",
+                f"日志第 {index} 行必须是 JSON 对象",
                 line=index,
                 file=str(file),
             )
+        job = row.get("job")
+        stage = row.get("stage")
+        text = row.get("text")
+        at = row.get("at")
+        if (
+            row.get("project") != expected_project
+            or row.get("seq") != index
+            or stage not in LABEL
+            or not isinstance(job, str)
+            or not JOB_RE.fullmatch(job)
+        ):
+            raise HandoffError(
+                "LOG_CORRUPTED",
+                f"日志第 {index} 行项目、序号、任务号或状态异常",
+                line=index,
+                file=str(file),
+            )
+        if not _valid_iso_timestamp(at) or not isinstance(text, str) or not text.strip():
+            raise HandoffError(
+                "LOG_CORRUPTED",
+                f"日志第 {index} 行缺少有效时间 (at) 或摘要 (text)",
+                line=index,
+                job=job,
+                file=str(file),
+            )
+        for opt_field in ("files", "checks", "risks"):
+            if opt_field in row and row[opt_field] is not None and not isinstance(row[opt_field], str):
+                raise HandoffError(
+                    "LOG_CORRUPTED",
+                    f"日志第 {index} 行字段 {opt_field} 必须是字符串",
+                    line=index,
+                    job=job,
+                    file=str(file),
+                )
+        if stage == "done" and not (row.get("checks") or "").strip():
+            raise HandoffError(
+                "LOG_CORRUPTED",
+                f"日志第 {index} 行 done 记录缺少非空 checks",
+                line=index,
+                job=job,
+                file=str(file),
+            )
+        prev_stage = latest.get(job)
+        if stage not in NEXT.get(prev_stage, set()):
+            raise HandoffError(
+                "LOG_CORRUPTED",
+                f"日志第 {index} 行状态流转非法：{job} 不能从 {prev_stage or '未登记'} 转为 {stage}",
+                line=index,
+                job=job,
+                current_stage=prev_stage or "missing",
+                found_stage=stage,
+                file=str(file),
+            )
+        if stage == "requested" and any(s in ACTIVE for s in latest.values()):
+            raise HandoffError(
+                "LOG_CORRUPTED",
+                f"日志第 {index} 行在已有未结束任务时新开了任务 {job}",
+                line=index,
+                job=job,
+                file=str(file),
+            )
+        latest[job] = stage
         rows.append(row)
     return rows
 
@@ -224,13 +292,19 @@ def render(folder: Path, rows):
         "",
         f"**{LABEL[last['stage']]}** · {last['at']}",
         "",
-        "## 本轮要求",
+        "## 原始需求",
         "",
         task[0]["text"],
         "",
-        "## 进度与交接",
-        "",
     ]
+    for key, heading in (
+        ("checks", "## 原始验收标准"),
+        ("files", "## 约定范围 / 涉及文件"),
+        ("risks", "## 约束与注意事项"),
+    ):
+        if task[0].get(key):
+            lines += [heading, "", task[0][key], ""]
+    lines += ["## 进度与交接", ""]
     for e in task[1:]:
         lines += [f"### {e['at'][11:19]} · {LABEL[e['stage']]}", "", e["text"], ""]
         for key, label in (("files", "涉及文件"), ("checks", "验证结果"), ("risks", "风险与待办")):
@@ -249,7 +323,7 @@ def render(folder: Path, rows):
 
 
 def record(folder: Path, job: str, stage: str, text: str, *, project: str, **details):
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", job):
+    if not JOB_RE.fullmatch(job):
         raise HandoffError("INVALID_JOB_ID", "任务编号只用字母、数字、短横线和下划线，最多 64 字符", job=job)
     if not text.strip() or stage not in LABEL:
         raise HandoffError("INVALID_ARGUMENT", "请填写状态与摘要")
@@ -300,6 +374,12 @@ def status(folder: Path, job: str, project: str):
         return with_meta(dict(project=project, job=job, stage="missing"))
     last = dict(rows[-1])
     if last["stage"] in ("accepted", "changes"):
+        if len(rows) < 2 or rows[-2]["stage"] != "done":
+            raise HandoffError(
+                "LOG_CORRUPTED",
+                f"任务 {job} 的 {last['stage']} 记录缺少前置 done 交付记录",
+                job=job,
+            )
         last["delivery"] = rows[-2]
     return with_meta(last)
 

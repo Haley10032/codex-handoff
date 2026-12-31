@@ -46,14 +46,36 @@ class TaskLogTemplateTests(unittest.TestCase):
         self.assertEqual(data["event_count"], 0)
         self.assertEqual(data["active_jobs"], [])
         self.assertEqual(data["protocol_version"], 1)
-        self.assertTrue(isinstance(data["script_version"], str) and len(data["script_version"]) > 0)
+        self.assertEqual(data["script_version"], "1.2.0")
         self.assertEqual(Path(data["folder"]), self.handoff_dir)
 
-    def test_full_happy_path_and_handoff_rendering(self):
-        code, data, _ = self.run_cli("001", "JOB-01", "requested", "Implement feature A", "--checks", "pytest passes")
+    def test_full_happy_path_and_handoff_preserves_original_criteria(self):
+        code, data, _ = self.run_cli(
+            "001",
+            "JOB-01",
+            "requested",
+            "Implement feature A",
+            "--checks",
+            "All 12 unit tests pass; no unrelated edits",
+            "--files",
+            "src/a.py",
+            "--risks",
+            "Do not touch config files",
+        )
         self.assertEqual(code, 0)
         self.assertTrue(data["ok"])
         self.assertEqual(data["stage"], "requested")
+
+        # HANDOFF.md must already include original acceptance criteria, scope, and constraints.
+        handoff_md = (self.handoff_dir / "HANDOFF.md").read_text(encoding="utf-8")
+        self.assertIn("## 原始需求", handoff_md)
+        self.assertIn("Implement feature A", handoff_md)
+        self.assertIn("## 原始验收标准", handoff_md)
+        self.assertIn("All 12 unit tests pass; no unrelated edits", handoff_md)
+        self.assertIn("## 约定范围 / 涉及文件", handoff_md)
+        self.assertIn("src/a.py", handoff_md)
+        self.assertIn("## 约束与注意事项", handoff_md)
+        self.assertIn("Do not touch config files", handoff_md)
 
         # probe should report the active job while it is still open.
         code, pdata, _ = self.run_cli("001", "INIT", "probe")
@@ -100,6 +122,7 @@ class TaskLogTemplateTests(unittest.TestCase):
 
         handoff_md = (self.handoff_dir / "HANDOFF.md").read_text(encoding="utf-8")
         self.assertIn("# 001 · JOB-01", handoff_md)
+        self.assertIn("All 12 unit tests pass; no unrelated edits", handoff_md)
         self.assertIn("Feature A implemented", handoff_md)
         self.assertIn("Verified independently", handoff_md)
 
@@ -107,14 +130,12 @@ class TaskLogTemplateTests(unittest.TestCase):
         code, _, _ = self.run_cli("001", "JOB-A", "requested", "Task A")
         self.assertEqual(code, 0)
 
-        # Second active job in the same project must be blocked with structured error.
         code, err, _ = self.run_cli("001", "JOB-B", "requested", "Task B")
         self.assertEqual(code, 3)
         self.assertFalse(err["ok"])
         self.assertEqual(err["error_code"], "ACTIVE_JOB_EXISTS")
         self.assertFalse(err["retryable"])
 
-        # Transitioning directly from requested -> done must fail.
         code, err, _ = self.run_cli("001", "JOB-A", "done", "Skipped received", "--checks", "none")
         self.assertEqual(code, 3)
         self.assertFalse(err["ok"])
@@ -123,7 +144,6 @@ class TaskLogTemplateTests(unittest.TestCase):
         code, _, _ = self.run_cli("001", "JOB-A", "received", "Started")
         self.assertEqual(code, 0)
 
-        # done without --checks must fail.
         code, err, _ = self.run_cli("001", "JOB-A", "done", "Missing checks")
         self.assertEqual(code, 3)
         self.assertFalse(err["ok"])
@@ -133,7 +153,6 @@ class TaskLogTemplateTests(unittest.TestCase):
         code, _, _ = self.run_cli("001", "JOB-ACK", "requested", "Waiting for Codex")
         self.assertEqual(code, 0)
 
-        # Still requested -> exit code 4 with ACK_TIMEOUT.
         code, data, _ = self.run_cli("001", "JOB-ACK", "wait", "--ack-timeout", "0.1", "--timeout", "5")
         self.assertEqual(code, 4)
         self.assertFalse(data["ok"])
@@ -142,7 +161,6 @@ class TaskLogTemplateTests(unittest.TestCase):
         self.assertTrue(data["ack_timed_out"])
         self.assertEqual(data["stage"], "requested")
 
-        # Once received -> ack-timeout must NOT fire; overall timeout exits with code 2 (WAIT_TIMEOUT).
         code, _, _ = self.run_cli("001", "JOB-ACK", "received", "Picked up")
         self.assertEqual(code, 0)
 
@@ -167,7 +185,6 @@ class TaskLogTemplateTests(unittest.TestCase):
         self.assertFalse(data["retryable"])
         self.assertEqual(data["stage"], "failed")
 
-        # Cancelled job returns TASK_CANCELLED + exit code 1.
         code, _, _ = self.run_cli("001", "JOB-CANCEL", "requested", "Task to cancel")
         self.assertEqual(code, 0)
         code, _, _ = self.run_cli("001", "JOB-CANCEL", "cancelled", "Cancelled by user")
@@ -177,7 +194,6 @@ class TaskLogTemplateTests(unittest.TestCase):
         self.assertFalse(data["ok"])
         self.assertEqual(data["error_code"], "TASK_CANCELLED")
 
-        # Delete HANDOFF.md and verify rebuild restores it.
         handoff_path = self.handoff_dir / "HANDOFF.md"
         handoff_path.unlink()
         self.assertFalse(handoff_path.exists())
@@ -216,32 +232,105 @@ class TaskLogTemplateTests(unittest.TestCase):
         code, _, _ = self.run_cli("001", "JOB-CORRUPT", "requested", "Valid first line")
         self.assertEqual(code, 0)
 
-        # Append truncated trailing line without newline.
         log_file = self.handoff_dir / "progress.jsonl"
         with log_file.open("ab") as f:
             f.write(b'{"project":"001","job":"JOB-CORRUPT","seq":2,"stage":"recei')
 
-        # probe must NOT return 0 when log is corrupted.
         code, pdata, _ = self.run_cli("001", "INIT", "probe")
         self.assertEqual(code, 3)
         self.assertFalse(pdata["ok"])
         self.assertEqual(pdata["error_code"], "LOG_CORRUPTED")
         self.assertFalse(pdata["retryable"])
 
-        # wait must NOT misreport exit 4 (ACK_TIMEOUT); it must return exit 3 (LOG_CORRUPTED).
         code, wdata, _ = self.run_cli("001", "JOB-CORRUPT", "wait", "--ack-timeout", "0.2", "--timeout", "5")
         self.assertEqual(code, 3)
         self.assertFalse(wdata["ok"])
         self.assertEqual(wdata["error_code"], "LOG_CORRUPTED")
         self.assertFalse(wdata["retryable"])
 
-        # Invalid JSON with newline must also fail immediately with LOG_CORRUPTED.
         with log_file.open("ab") as f:
             f.write(b"\n")
         code, sdata, _ = self.run_cli("001", "JOB-CORRUPT", "status")
         self.assertEqual(code, 3)
         self.assertFalse(sdata["ok"])
         self.assertEqual(sdata["error_code"], "LOG_CORRUPTED")
+
+    def test_synthetic_accepted_without_requested_rejected_as_log_corrupted(self):
+        log_file = self.handoff_dir / "progress.jsonl"
+        bad_row = {
+            "project": "001",
+            "job": "JOB-SYN",
+            "seq": 1,
+            "at": "2026-12-31T10:00:00+08:00",
+            "stage": "accepted",
+            "text": "Jumped straight to accepted",
+        }
+        log_file.write_text(json.dumps(bad_row, ensure_ascii=False) + "\n", encoding="utf-8")
+
+        for args in (
+            ("001", "INIT", "probe"),
+            ("001", "JOB-SYN", "status"),
+            ("001", "JOB-SYN", "wait", "--timeout", "1"),
+        ):
+            code, data, _ = self.run_cli(*args)
+            self.assertEqual(code, 3)
+            self.assertFalse(data["ok"])
+            self.assertEqual(data["error_code"], "LOG_CORRUPTED")
+
+    def test_missing_required_fields_rejected_without_dirty_append(self):
+        log_file = self.handoff_dir / "progress.jsonl"
+        bad_row = {
+            "project": "001",
+            "job": "JOB-MISSING",
+            "seq": 1,
+            "stage": "requested",
+            # Missing both 'at' and 'text'
+        }
+        original = json.dumps(bad_row, ensure_ascii=False) + "\n"
+        log_file.write_text(original, encoding="utf-8")
+
+        code, pdata, _ = self.run_cli("001", "INIT", "probe")
+        self.assertEqual(code, 3)
+        self.assertEqual(pdata["error_code"], "LOG_CORRUPTED")
+
+        # Attempting to append received must fail BEFORE writing anything to disk.
+        code, rdata, _ = self.run_cli("001", "JOB-MISSING", "received", "Should not write")
+        self.assertEqual(code, 3)
+        self.assertEqual(rdata["error_code"], "LOG_CORRUPTED")
+        self.assertEqual(log_file.read_text(encoding="utf-8"), original)
+
+    def test_done_without_checks_and_illegal_transition_rejected_as_log_corrupted(self):
+        log_file = self.handoff_dir / "progress.jsonl"
+        # Case A: done without checks
+        rows_a = [
+            {"project": "001", "job": "JOB-D", "seq": 1, "at": "2026-12-31T10:00:00+08:00", "stage": "requested", "text": "Do X"},
+            {"project": "001", "job": "JOB-D", "seq": 2, "at": "2026-12-31T10:00:10+08:00", "stage": "received", "text": "Got X"},
+            {"project": "001", "job": "JOB-D", "seq": 3, "at": "2026-12-31T10:01:00+08:00", "stage": "done", "text": "Done X"},
+        ]
+        log_file.write_text("\n".join(json.dumps(r) for r in rows_a) + "\n", encoding="utf-8")
+        code, data, _ = self.run_cli("001", "INIT", "probe")
+        self.assertEqual(code, 3)
+        self.assertEqual(data["error_code"], "LOG_CORRUPTED")
+
+        # Case B: requested -> done skipping received
+        rows_b = [
+            {"project": "001", "job": "JOB-E", "seq": 1, "at": "2026-12-31T10:00:00+08:00", "stage": "requested", "text": "Do Y"},
+            {"project": "001", "job": "JOB-E", "seq": 2, "at": "2026-12-31T10:01:00+08:00", "stage": "done", "text": "Done Y", "checks": "ok"},
+        ]
+        log_file.write_text("\n".join(json.dumps(r) for r in rows_b) + "\n", encoding="utf-8")
+        code, data, _ = self.run_cli("001", "INIT", "probe")
+        self.assertEqual(code, 3)
+        self.assertEqual(data["error_code"], "LOG_CORRUPTED")
+
+        # Case C: two overlapping active jobs
+        rows_c = [
+            {"project": "001", "job": "JOB-1", "seq": 1, "at": "2026-12-31T10:00:00+08:00", "stage": "requested", "text": "Job 1"},
+            {"project": "001", "job": "JOB-2", "seq": 2, "at": "2026-12-31T10:00:05+08:00", "stage": "requested", "text": "Job 2"},
+        ]
+        log_file.write_text("\n".join(json.dumps(r) for r in rows_c) + "\n", encoding="utf-8")
+        code, data, _ = self.run_cli("001", "INIT", "probe")
+        self.assertEqual(code, 3)
+        self.assertEqual(data["error_code"], "LOG_CORRUPTED")
 
 
 if __name__ == "__main__":
