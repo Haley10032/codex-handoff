@@ -16,12 +16,12 @@ import sys
 import tempfile
 import time
 
-SCRIPT_VERSION = "1.3.0"
+SCRIPT_VERSION = "1.3.1"
 PROTOCOL_VERSION = 1
 
 LOCAL_PROJECT = "001"  # Change to your 3-digit project ID when copying to a project.
 JOB_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
-FIX_SUFFIX_RE = re.compile(r"-FIX\d*$", re.IGNORECASE)
+FIX_SUFFIX_RE = re.compile(r"(?:-FIX\d*)+$", re.IGNORECASE)
 LABEL = {
     "requested": "待接单",
     "received": "已接单",
@@ -33,12 +33,13 @@ LABEL = {
     "changes": "需修改",
 }
 ACTIVE = {"requested", "received", "running"}
+OPEN = {"requested", "received", "running", "done"}
 NEXT = {
     None: {"requested"},
     "requested": {"received", "cancelled", "failed"},
     "received": {"running", "done", "failed", "cancelled"},
     "running": {"running", "done", "failed", "cancelled"},
-    "done": {"accepted", "changes"},
+    "done": {"accepted", "changes", "cancelled"},
 }
 TERMINAL_ERROR_CODE = {
     "failed": "TASK_FAILED",
@@ -238,10 +239,10 @@ def events(folder: Path, project: str | None = None):
                 found_stage=stage,
                 file=str(file),
             )
-        if stage == "requested" and any(s in ACTIVE for s in latest.values()):
+        if stage == "requested" and any(s in OPEN for s in latest.values()):
             raise HandoffError(
                 "LOG_CORRUPTED",
-                f"日志第 {index} 行在已有未结束任务时新开了任务 {job}",
+                f"日志第 {index} 行在已有未结束或待复核任务时新开了任务 {job}",
                 line=index,
                 job=job,
                 file=str(file),
@@ -269,6 +270,16 @@ def active_jobs_from(rows) -> list[dict]:
     return [{"job": job, "stage": stage} for job, stage in latest.items() if stage in ACTIVE]
 
 
+def pending_review_jobs_from(rows) -> list[dict]:
+    latest = {e["job"]: e["stage"] for e in rows}
+    return [{"job": job, "stage": stage} for job, stage in latest.items() if stage == "done"]
+
+
+def open_jobs_from(rows) -> list[dict]:
+    latest = {e["job"]: e["stage"] for e in rows}
+    return [{"job": job, "stage": stage} for job, stage in latest.items() if stage in OPEN]
+
+
 def probe(folder: Path):
     with writer(folder):
         with tempfile.TemporaryFile(dir=folder) as f:
@@ -278,6 +289,9 @@ def probe(folder: Path):
             with log_file.open("ab"):
                 pass
         rows = events(folder, project=LOCAL_PROJECT)
+    active = active_jobs_from(rows)
+    pending_review = pending_review_jobs_from(rows)
+    open_jobs = open_jobs_from(rows)
     return with_meta(
         dict(
             folder=str(folder),
@@ -285,7 +299,10 @@ def probe(folder: Path):
             writable=True,
             log_ok=True,
             event_count=len(rows),
-            active_jobs=active_jobs_from(rows),
+            active_jobs=active,
+            pending_review_jobs=pending_review,
+            open_jobs=open_jobs,
+            can_dispatch=(len(open_jobs) == 0),
         )
     )
 
@@ -352,12 +369,14 @@ def record(folder: Path, job: str, stage: str, text: str, *, project: str, **det
                 current_stage=current_stage or "missing",
                 requested_stage=stage,
             )
-        active = active_jobs_from(rows)
-        if stage == "requested" and active:
+        open_jobs = open_jobs_from(rows)
+        if stage == "requested" and open_jobs:
             raise HandoffError(
                 "ACTIVE_JOB_EXISTS",
-                "本项目还有未结束的任务，请先核对原任务",
-                active_jobs=active,
+                "本项目还有未结束或待复核的任务，请先完成验收/处理（或用 cancelled 显式结束原任务）",
+                active_jobs=active_jobs_from(rows),
+                pending_review_jobs=pending_review_jobs_from(rows),
+                open_jobs=open_jobs,
             )
         e = dict(
             project=project,
@@ -406,6 +425,7 @@ def resume(folder: Path, project: str):
             dict(
                 project=project,
                 job=None,
+                root_job=None,
                 stage="empty",
                 next_action="dispatch_next",
                 retry_count=0,
@@ -416,41 +436,43 @@ def resume(folder: Path, project: str):
                 folder=str(folder),
             )
         )
-    active = active_jobs_from(rows)
-    target_job = active[0]["job"] if active else rows[-1]["job"]
+    open_jobs = open_jobs_from(rows)
+    target_job = open_jobs[0]["job"] if open_jobs else rows[-1]["job"]
     task_rows = [e for e in rows if e["job"] == target_job]
     last = task_rows[-1]
     stage = last["stage"]
-    base_job = _base_job_id(target_job)
+    root_job = _base_job_id(target_job)
     latest_by_job = {e["job"]: e["stage"] for e in rows}
     retry_count = sum(
         1
         for j, st in latest_by_job.items()
-        if _base_job_id(j) == base_job and st in ("changes", "failed")
+        if _base_job_id(j) == root_job and st in ("changes", "failed")
     )
     delivery = task_rows[-2] if stage in ("accepted", "changes") and len(task_rows) >= 2 else None
     checks = last.get("checks") or (delivery.get("checks", "") if delivery else "")
     files = last.get("files") or (delivery.get("files", "") if delivery else "")
     risks = last.get("risks") or (delivery.get("risks", "") if delivery else "")
-    return with_meta(
-        dict(
-            project=project,
-            job=target_job,
-            stage=stage,
-            next_action=RESUME_NEXT_ACTION[stage],
-            retry_count=retry_count,
-            can_dispatch=(len(active) == 0 and stage != "done"),
-            event_count=len(rows),
-            at=last["at"],
-            summary=last["text"],
-            checks=checks,
-            files=files,
-            risks=risks,
-            original_request=task_rows[0]["text"],
-            original_checks=task_rows[0].get("checks", ""),
-            folder=str(folder),
-        )
+    payload = dict(
+        project=project,
+        job=target_job,
+        root_job=root_job,
+        stage=stage,
+        next_action=RESUME_NEXT_ACTION[stage],
+        retry_count=retry_count,
+        can_dispatch=(len(open_jobs) == 0),
+        event_count=len(rows),
+        at=last["at"],
+        summary=last["text"],
+        checks=checks,
+        files=files,
+        risks=risks,
+        original_request=task_rows[0]["text"],
+        original_checks=task_rows[0].get("checks", ""),
+        folder=str(folder),
     )
+    if stage == "changes":
+        payload["suggested_rework_job"] = f"{root_job}-FIX{retry_count}"
+    return with_meta(payload)
 
 
 def _file_fingerprint(path: Path):

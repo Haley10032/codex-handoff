@@ -262,14 +262,24 @@ if ($runWorkspace) {
                             Add-Check -Id "log_integrity" -Status "warn" -Message "旧版脚本未返回日志完整性字段" -Detail "升级 task_log.py 到 v$tplScriptVer 后可自动校验"
                         }
 
-                        $activeCount = if ($probeObj.active_jobs) { @($probeObj.active_jobs).Count } else { 0 }
-                        if ($activeCount -eq 0) {
+                        $openJobsList = @()
+                        if ($probeObj.PSObject.Properties.Name -contains "open_jobs") {
+                            $openJobsList = @($probeObj.open_jobs | Where-Object { $_ -ne $null })
+                        } else {
+                            if ($probeObj.active_jobs) { $openJobsList += @($probeObj.active_jobs) }
+                            if ($probeObj.PSObject.Properties.Name -contains "pending_review_jobs" -and $probeObj.pending_review_jobs) {
+                                $openJobsList += @($probeObj.pending_review_jobs)
+                            }
+                        }
+                        $probeBlocksDispatch = ($probeObj.PSObject.Properties.Name -contains "can_dispatch" -and $probeObj.can_dispatch -eq $false)
+
+                        if ($openJobsList.Count -eq 0 -and -not $probeBlocksDispatch) {
                             $hasActiveJobs = $false
-                            Add-Check -Id "active_jobs" -Status "pass" -Message "当前无未结束任务"
+                            Add-Check -Id "active_jobs" -Status "pass" -Message "当前无未结束或待复核任务"
                         } else {
                             $hasActiveJobs = $true
-                            $desc = (@($probeObj.active_jobs) | ForEach-Object { "$($_.job)($($_.stage))" }) -join ", "
-                            Add-Check -Id "active_jobs" -Status "warn" -Message ("当前存在 " + $activeCount + " 个未结束任务（暂不可派发新任务）") -Detail $desc
+                            $desc = ($openJobsList | ForEach-Object { "$($_.job)($($_.stage))" }) -join ", "
+                            Add-Check -Id "active_jobs" -Status "warn" -Message ("当前存在 " + $openJobsList.Count + " 个未结束/待复核任务（暂不可派发新任务）") -Detail $desc
                         }
                     } else {
                         $logIntegrity = $false

@@ -50,7 +50,10 @@ class TaskLogTemplateTests(unittest.TestCase):
         self.assertEqual(data["event_count"], 0)
         self.assertEqual(data["active_jobs"], [])
         self.assertEqual(data["protocol_version"], 1)
-        self.assertEqual(data["script_version"], "1.3.0")
+        self.assertEqual(data["script_version"], "1.3.1")
+        self.assertEqual(data["open_jobs"], [])
+        self.assertEqual(data["pending_review_jobs"], [])
+        self.assertTrue(data["can_dispatch"])
         self.assertEqual(Path(data["folder"]), self.handoff_dir)
 
     def test_full_happy_path_and_handoff_preserves_original_criteria(self):
@@ -362,34 +365,65 @@ class TaskLogTemplateTests(unittest.TestCase):
         self.assertEqual(data["next_action"], "wait")
         self.assertFalse(data["can_dispatch"])
 
-        # done -> review (must review before dispatching a new job -> can_dispatch=False)
+        # done -> review (unified can_dispatch=False across probe, resume, and requested!)
         self.run_cli("001", "FEAT-1", "done", "Done feature", "--checks", "10 passed", "--files", "a.py")
         code, data, _ = self.run_cli("001", "AUTO", "resume")
         self.assertEqual(data["stage"], "done")
+        self.assertEqual(data["root_job"], "FEAT-1")
         self.assertEqual(data["next_action"], "review")
         self.assertFalse(data["can_dispatch"])
         self.assertEqual(data["summary"], "Done feature")
         self.assertEqual(data["checks"], "10 passed")
         self.assertEqual(data["retry_count"], 0)
 
-        # changes -> rework, retry_count=1
+        # probe and requested MUST agree with resume while FEAT-1 is still awaiting review (done).
+        code, pdata, _ = self.run_cli("001", "INIT", "probe")
+        self.assertEqual(code, 0)
+        self.assertFalse(pdata["can_dispatch"])
+        self.assertEqual(pdata["pending_review_jobs"], [{"job": "FEAT-1", "stage": "done"}])
+
+        code, blocked, _ = self.run_cli("001", "FEAT-2", "requested", "Try skipping review of FEAT-1")
+        self.assertEqual(code, 3)
+        self.assertEqual(blocked["error_code"], "ACTIVE_JOB_EXISTS")
+
+        # changes -> rework, retry_count=1, suggested_rework_job=FEAT-1-FIX1
         self.run_cli("001", "FEAT-1", "changes", "Fix edge case")
         code, data, _ = self.run_cli("001", "AUTO", "resume")
         self.assertEqual(data["stage"], "changes")
         self.assertEqual(data["next_action"], "rework")
         self.assertEqual(data["retry_count"], 1)
+        self.assertEqual(data["suggested_rework_job"], "FEAT-1-FIX1")
         self.assertTrue(data["can_dispatch"])
 
-        # Follow-up fix job accepted -> dispatch_next, retry_count still reflects 1 prior rework
-        self.run_cli("001", "FEAT-1-FIX1", "requested", "Fix edge case", "--checks", "11 passed")
-        self.run_cli("001", "FEAT-1-FIX1", "received", "Fixing")
-        self.run_cli("001", "FEAT-1-FIX1", "done", "Fixed", "--checks", "11 passed")
-        self.run_cli("001", "FEAT-1-FIX1", "accepted", "Verified fix", "--checks", "11 passed")
+        # Second failure on FEAT-1-FIX1 -> retry_count=2, suggested_rework_job=FEAT-1-FIX2
+        self.run_cli("001", "FEAT-1-FIX1", "requested", "Fix edge case 1", "--checks", "11 passed")
+        self.run_cli("001", "FEAT-1-FIX1", "received", "Fixing 1")
+        self.run_cli("001", "FEAT-1-FIX1", "done", "Fixed 1", "--checks", "11 passed")
+        self.run_cli("001", "FEAT-1-FIX1", "changes", "Still failing")
         code, data, _ = self.run_cli("001", "AUTO", "resume")
-        self.assertEqual(data["job"], "FEAT-1-FIX1")
-        self.assertEqual(data["stage"], "accepted")
-        self.assertEqual(data["next_action"], "dispatch_next")
-        self.assertEqual(data["retry_count"], 1)
+        self.assertEqual(data["retry_count"], 2)
+        self.assertEqual(data["suggested_rework_job"], "FEAT-1-FIX2")
+
+        # Even if a nested suffix like FEAT-1-FIX1-FIX1 is used, retry_count must accumulate to 3 (never reset to 1).
+        self.run_cli("001", "FEAT-1-FIX1-FIX1", "requested", "Fix edge case 2", "--checks", "11 passed")
+        self.run_cli("001", "FEAT-1-FIX1-FIX1", "received", "Fixing 2")
+        self.run_cli("001", "FEAT-1-FIX1-FIX1", "done", "Fixed 2", "--checks", "11 passed")
+        self.run_cli("001", "FEAT-1-FIX1-FIX1", "changes", "Third failure")
+        code, data, _ = self.run_cli("001", "AUTO", "resume")
+        self.assertEqual(data["root_job"], "FEAT-1")
+        self.assertEqual(data["retry_count"], 3)
+        self.assertEqual(data["suggested_rework_job"], "FEAT-1-FIX3")
+
+        # Verify explicit escape hatch: done -> cancelled allows moving on cleanly.
+        self.run_cli("001", "FEAT-1-FIX3", "requested", "Final attempt", "--checks", "11 passed")
+        self.run_cli("001", "FEAT-1-FIX3", "received", "Working")
+        self.run_cli("001", "FEAT-1-FIX3", "done", "Delivered", "--checks", "11 passed")
+        code, cdata, _ = self.run_cli("001", "FEAT-1-FIX3", "cancelled", "User skipped review")
+        self.assertEqual(code, 0)
+        self.assertEqual(cdata["stage"], "cancelled")
+        code, data, _ = self.run_cli("001", "AUTO", "resume")
+        self.assertEqual(data["stage"], "cancelled")
+        self.assertEqual(data["next_action"], "stopped")
         self.assertTrue(data["can_dispatch"])
 
     def test_wait_skips_reparsing_when_file_stat_unchanged_and_wakes_on_update(self):
