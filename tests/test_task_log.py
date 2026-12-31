@@ -1,12 +1,16 @@
 """Unit tests for scripts/task_log_template.py."""
 
+import importlib.util
 import json
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
+from unittest import mock
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -46,7 +50,7 @@ class TaskLogTemplateTests(unittest.TestCase):
         self.assertEqual(data["event_count"], 0)
         self.assertEqual(data["active_jobs"], [])
         self.assertEqual(data["protocol_version"], 1)
-        self.assertEqual(data["script_version"], "1.2.0")
+        self.assertEqual(data["script_version"], "1.3.0")
         self.assertEqual(Path(data["folder"]), self.handoff_dir)
 
     def test_full_happy_path_and_handoff_preserves_original_criteria(self):
@@ -331,6 +335,102 @@ class TaskLogTemplateTests(unittest.TestCase):
         code, data, _ = self.run_cli("001", "INIT", "probe")
         self.assertEqual(code, 3)
         self.assertEqual(data["error_code"], "LOG_CORRUPTED")
+
+    def test_resume_command_across_lifecycle_and_rework_count(self):
+        # Empty log -> dispatch_next, can_dispatch=True
+        code, data, _ = self.run_cli("001", "AUTO", "resume")
+        self.assertEqual(code, 0)
+        self.assertTrue(data["ok"])
+        self.assertIsNone(data["job"])
+        self.assertEqual(data["stage"], "empty")
+        self.assertEqual(data["next_action"], "dispatch_next")
+        self.assertTrue(data["can_dispatch"])
+
+        # requested -> wait_or_wake, can_dispatch=False
+        self.run_cli("001", "FEAT-1", "requested", "Build feature", "--checks", "All tests green")
+        code, data, _ = self.run_cli("001", "AUTO", "resume")
+        self.assertEqual(code, 0)
+        self.assertEqual(data["job"], "FEAT-1")
+        self.assertEqual(data["stage"], "requested")
+        self.assertEqual(data["next_action"], "wait_or_wake")
+        self.assertFalse(data["can_dispatch"])
+        self.assertEqual(data["original_checks"], "All tests green")
+
+        # received -> wait
+        self.run_cli("001", "FEAT-1", "received", "Started")
+        code, data, _ = self.run_cli("001", "AUTO", "resume")
+        self.assertEqual(data["next_action"], "wait")
+        self.assertFalse(data["can_dispatch"])
+
+        # done -> review (must review before dispatching a new job -> can_dispatch=False)
+        self.run_cli("001", "FEAT-1", "done", "Done feature", "--checks", "10 passed", "--files", "a.py")
+        code, data, _ = self.run_cli("001", "AUTO", "resume")
+        self.assertEqual(data["stage"], "done")
+        self.assertEqual(data["next_action"], "review")
+        self.assertFalse(data["can_dispatch"])
+        self.assertEqual(data["summary"], "Done feature")
+        self.assertEqual(data["checks"], "10 passed")
+        self.assertEqual(data["retry_count"], 0)
+
+        # changes -> rework, retry_count=1
+        self.run_cli("001", "FEAT-1", "changes", "Fix edge case")
+        code, data, _ = self.run_cli("001", "AUTO", "resume")
+        self.assertEqual(data["stage"], "changes")
+        self.assertEqual(data["next_action"], "rework")
+        self.assertEqual(data["retry_count"], 1)
+        self.assertTrue(data["can_dispatch"])
+
+        # Follow-up fix job accepted -> dispatch_next, retry_count still reflects 1 prior rework
+        self.run_cli("001", "FEAT-1-FIX1", "requested", "Fix edge case", "--checks", "11 passed")
+        self.run_cli("001", "FEAT-1-FIX1", "received", "Fixing")
+        self.run_cli("001", "FEAT-1-FIX1", "done", "Fixed", "--checks", "11 passed")
+        self.run_cli("001", "FEAT-1-FIX1", "accepted", "Verified fix", "--checks", "11 passed")
+        code, data, _ = self.run_cli("001", "AUTO", "resume")
+        self.assertEqual(data["job"], "FEAT-1-FIX1")
+        self.assertEqual(data["stage"], "accepted")
+        self.assertEqual(data["next_action"], "dispatch_next")
+        self.assertEqual(data["retry_count"], 1)
+        self.assertTrue(data["can_dispatch"])
+
+    def test_wait_skips_reparsing_when_file_stat_unchanged_and_wakes_on_update(self):
+        self.run_cli("001", "JOB-CACHE", "requested", "Check wait cache")
+        self.run_cli("001", "JOB-CACHE", "received", "Working")
+
+        spec = importlib.util.spec_from_file_location("task_log_under_test", self.script)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        call_count = 0
+        orig_events = mod.events
+
+        def counting_events(*args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            return orig_events(*args, **kwargs)
+
+        # Case 1: Multiple polls while file does not change -> events() called ONLY once.
+        with mock.patch.object(mod, "events", side_effect=counting_events):
+            res, code = mod.wait(self.handoff_dir, "JOB-CACHE", "001", timeout=0.25, interval=0.04, ack_timeout=1)
+        self.assertEqual(code, 2)
+        self.assertEqual(res["error_code"], "WAIT_TIMEOUT")
+        self.assertEqual(call_count, 1)
+
+        # Case 2: File updated mid-wait -> fingerprint changes, re-parses and returns exit 0.
+        call_count = 0
+
+        def mark_done_soon():
+            time.sleep(0.12)
+            self.run_cli("001", "JOB-CACHE", "done", "Finished", "--checks", "ok")
+
+        t = threading.Thread(target=mark_done_soon, daemon=True)
+        t.start()
+        with mock.patch.object(mod, "events", side_effect=counting_events):
+            res, code = mod.wait(self.handoff_dir, "JOB-CACHE", "001", timeout=2.0, interval=0.03, ack_timeout=1)
+        t.join(timeout=2)
+        self.assertEqual(code, 0)
+        self.assertEqual(res["stage"], "done")
+        # Only initial parse + post-update parse (2 calls instead of ~5+ polls).
+        self.assertLessEqual(call_count, 3)
 
 
 if __name__ == "__main__":

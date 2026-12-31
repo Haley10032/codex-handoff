@@ -16,11 +16,12 @@ import sys
 import tempfile
 import time
 
-SCRIPT_VERSION = "1.2.0"
+SCRIPT_VERSION = "1.3.0"
 PROTOCOL_VERSION = 1
 
 LOCAL_PROJECT = "001"  # Change to your 3-digit project ID when copying to a project.
 JOB_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+FIX_SUFFIX_RE = re.compile(r"-FIX\d*$", re.IGNORECASE)
 LABEL = {
     "requested": "待接单",
     "received": "已接单",
@@ -43,6 +44,16 @@ TERMINAL_ERROR_CODE = {
     "failed": "TASK_FAILED",
     "cancelled": "TASK_CANCELLED",
     "changes": "CHANGES_REQUESTED",
+}
+RESUME_NEXT_ACTION = {
+    "requested": "wait_or_wake",
+    "received": "wait",
+    "running": "wait",
+    "done": "review",
+    "accepted": "dispatch_next",
+    "changes": "rework",
+    "failed": "report_failure",
+    "cancelled": "stopped",
 }
 
 
@@ -384,6 +395,72 @@ def status(folder: Path, job: str, project: str):
     return with_meta(last)
 
 
+def _base_job_id(job: str) -> str:
+    return FIX_SUFFIX_RE.sub("", job)
+
+
+def resume(folder: Path, project: str):
+    rows = events_with_grace(folder, project=project)
+    if not rows:
+        return with_meta(
+            dict(
+                project=project,
+                job=None,
+                stage="empty",
+                next_action="dispatch_next",
+                retry_count=0,
+                can_dispatch=True,
+                event_count=0,
+                summary="尚无历史任务记录，可直接规划并派发首个任务。",
+                checks="",
+                folder=str(folder),
+            )
+        )
+    active = active_jobs_from(rows)
+    target_job = active[0]["job"] if active else rows[-1]["job"]
+    task_rows = [e for e in rows if e["job"] == target_job]
+    last = task_rows[-1]
+    stage = last["stage"]
+    base_job = _base_job_id(target_job)
+    latest_by_job = {e["job"]: e["stage"] for e in rows}
+    retry_count = sum(
+        1
+        for j, st in latest_by_job.items()
+        if _base_job_id(j) == base_job and st in ("changes", "failed")
+    )
+    delivery = task_rows[-2] if stage in ("accepted", "changes") and len(task_rows) >= 2 else None
+    checks = last.get("checks") or (delivery.get("checks", "") if delivery else "")
+    files = last.get("files") or (delivery.get("files", "") if delivery else "")
+    risks = last.get("risks") or (delivery.get("risks", "") if delivery else "")
+    return with_meta(
+        dict(
+            project=project,
+            job=target_job,
+            stage=stage,
+            next_action=RESUME_NEXT_ACTION[stage],
+            retry_count=retry_count,
+            can_dispatch=(len(active) == 0 and stage != "done"),
+            event_count=len(rows),
+            at=last["at"],
+            summary=last["text"],
+            checks=checks,
+            files=files,
+            risks=risks,
+            original_request=task_rows[0]["text"],
+            original_checks=task_rows[0].get("checks", ""),
+            folder=str(folder),
+        )
+    )
+
+
+def _file_fingerprint(path: Path):
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    return (st.st_size, st.st_mtime_ns, st.st_ino)
+
+
 def wait(folder: Path, job: str, project: str, timeout: float = 1800, interval: float = 2, ack_timeout: float = 45):
     if not math.isfinite(timeout) or timeout < 0:
         raise HandoffError("INVALID_ARGUMENT", "等待时间无效")
@@ -392,8 +469,14 @@ def wait(folder: Path, job: str, project: str, timeout: float = 1800, interval: 
     start = time.monotonic()
     end = start + timeout
     ack_end = (start + ack_timeout) if ack_timeout > 0 else None
+    last_fp = object()
+    result = None
     while True:
-        result = status(locate(folder), job, project)
+        target = locate(folder)
+        fp = _file_fingerprint(target / "progress.jsonl")
+        if result is None or fp != last_fp:
+            result = status(target, job, project)
+            last_fp = fp
         stage = result["stage"]
         if stage == "missing":
             raise HandoffError(
@@ -454,7 +537,7 @@ def main():
     p = JsonArgumentParser(description=__doc__)
     p.add_argument("project", type=int)
     p.add_argument("job")
-    p.add_argument("action", choices=[*LABEL, "status", "wait", "rebuild", "probe"])
+    p.add_argument("action", choices=[*LABEL, "status", "wait", "rebuild", "probe", "resume"])
     p.add_argument("text", nargs="?", default="")
     for field in ("files", "checks", "risks"):
         p.add_argument("--" + field)
@@ -484,6 +567,8 @@ def main():
             result = probe(folder)
         elif a.action == "status":
             result = dict(status(folder, a.job, project), folder=str(folder))
+        elif a.action == "resume":
+            result = resume(folder, project)
         elif a.action == "rebuild":
             with writer(folder):
                 render(folder, events(folder, project=project))

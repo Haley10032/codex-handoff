@@ -95,6 +95,34 @@ Discover tool paths automatically on the local machine before asking the user:
 - **`<CODEX_EXE>`**: `command -v codex`
 - **`<PYTHON_EXE>`**: `<WORKSPACE>/.venv/bin/python` if present, otherwise `python3`.
 
+## Supervision Modes (Match Review Depth to Task Risk)
+
+Default to **`Standard`** unless the user specifies another mode:
+
+| Mode | Antigravity's Role | Verification Depth | Auto-Advance? | Best For |
+|---|---|---|---|---|
+| **Lite** | Light reviewer | Check changed files/scope and run targeted tests for touched modules only | Yes | Docs, small copy/UI tweaks, low-risk fixes |
+| **Standard** *(Default)* | Balanced supervisor | Independent code review + regression test suite | Yes | Daily feature & bugfix milestones |
+| **Strict** | Release-grade reviewer | Full test suite + edge-case, compatibility, privacy, and redline audit | Yes (pause before public release) | Releases, refactors, public repo publishing |
+| **Monitor** | Progress watchdog | Track progress, wake stalled threads (`-WakeOnly`), report `done` / failures | **No** (stop and report to user; do NOT auto-dispatch next job) | User-led coding or exploratory work |
+
+Record the active mode in `<WORKSPACE>/tmp/current_task.md` so both agents share expectations.
+
+## Resuming Supervision (New Chat / After Compaction)
+
+Whenever the user asks to resume an existing project (e.g. "恢复昨天的开发工作，看看 Codex 做到哪里了"), run one read-only command inside the standard sandbox:
+```powershell
+& "<PYTHON_EXE>" -B "<WORKSPACE>\tmp\handoff\task_log.py" <PROJECT_ID> AUTO resume
+```
+Act directly on the returned `next_action`:
+- `"wait_or_wake"` (`requested`) → Run `wait --ack-timeout 45 --timeout 1800`; if exit `4`, wake once via `-WakeOnly` (never re-queue).
+- `"wait"` (`received` / `running`) → Resume background `wait --timeout 1800` and end turn.
+- `"review"` (`done`) → Run verification according to the active supervision mode (in `Monitor` mode, report summary to the user and wait).
+- `"dispatch_next"` (`accepted` / `empty`) → Do **NOT** re-verify the accepted job; in `Monitor` mode stay paused, otherwise plan and dispatch the next milestone.
+- `"rework"` (`changes`) → Plan and dispatch the follow-up fix job (e.g. `<JOB_ID>-FIX1`).
+- `"report_failure"` (`failed`) → Report failure summary/logs to the user.
+- `"stopped"` (`cancelled`) → Stay stopped unless the user asks to restart.
+
 ## Required Per-Project Inputs
 
 Only ask the user for items that cannot be inferred from the active workspace:
@@ -186,7 +214,7 @@ Always inspect the exit code, `stage`, and structured JSON (`ok`, `error_code`, 
   ```powershell
   & "<PYTHON_EXE>" -B "<WORKSPACE>\tmp\handoff\task_log.py" <PROJECT_ID> <JOB_ID> accepted "<review summary>" --checks "<independent test counts>"
   ```
-  Then immediately proceed to the next phase (Step 1 → Step 4).
+  In `Lite` / `Standard` / `Strict` modes, proceed to the next phase (Step 1 → Step 4); in `Monitor` mode, stop and report to the user without auto-dispatching.
 - **Needs fixes**:
   ```powershell
   & "<PYTHON_EXE>" -B "<WORKSPACE>\tmp\handoff\task_log.py" <PROJECT_ID> <JOB_ID> changes "<exact defects to fix>"
@@ -198,4 +226,5 @@ Always inspect the exit code, `stage`, and structured JSON (`ok`, `error_code`, 
 - Valid transitions: `None → requested → received → running (optional) → done → accepted | changes` (or `failed` / `cancelled` from active states).
 - `done` requires non-empty `--checks`.
 - Inspect state: `task_log.py <PROJECT_ID> <JOB_ID> status`
+- One-command resume snapshot: `task_log.py <PROJECT_ID> AUTO resume`
 - Rebuild `HANDOFF.md` from `progress.jsonl`: `task_log.py <PROJECT_ID> <JOB_ID> rebuild`
