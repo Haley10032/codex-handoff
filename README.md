@@ -1,7 +1,8 @@
-# `codex-handoff` — Antigravity × Codex Desktop Collaboration Skill
+# `codex-handoff` (Beta) — Antigravity × Codex Desktop Collaboration Skill
 
-[中文](./README.md) · [English](./README.en.md)
+[中文](./README.md) · [English](./README.en.md) · [更新日志](./CHANGELOG.md)
 
+[![Status: Beta](https://img.shields.io/badge/Status-Beta-orange.svg)](./CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
 [![Platform: Windows Verified | macOS & Linux CLI](https://img.shields.io/badge/Platform-Windows%20Verified%20%7C%20macOS%20%26%20Linux%20CLI-lightgrey.svg)](#快速安装-1-分钟)
@@ -204,6 +205,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\co
 
 ```text
 codex-handoff/
+├── CHANGELOG.md                 # 版本更新日志
 ├── LICENSE                      # MIT 开源许可
 ├── README.md                    # 中文安装、诊断与使用说明
 ├── README.en.md                 # English documentation
