@@ -1,12 +1,14 @@
 # `codex-handoff` — Antigravity × Codex Desktop Collaboration Skill
 
+[中文](./README.md) · [English](./README.en.md)
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
 [![Platform: Windows | macOS | Linux](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](#快速安装-1-分钟)
 
-让 **Antigravity** 负责总体规划、拆单派发与独立验收，**Codex 桌面端** 负责实际写码与自测，同时你可以在 Codex 桌面端**全程实时围观**——不抢对话锁、自动适配 Codex 版本升级、默认后台静默唤醒不抢窗口焦点、等待阶段零 Token 消耗。
+> **防御龙说话看不懂？让哈基米帮你解释明白，哈基米还能帮你检查工作哦！**
 
-> **English TL;DR:** An [Antigravity](https://antigravity.google/) skill for supervising an open **Codex Desktop** conversation UUID using `codex queue --resume`, a workspace-local `tmp/handoff/` JSONL + Markdown journal with unambiguous structured error codes (`SCRIPT_VERSION` / `PROTOCOL_VERSION`), one-click environment diagnostics (`scripts/doctor.ps1`), automatic Windows Codex CLI discovery (`scripts/codex_queue.ps1`), and zero-token background `wait` wakeups (`--ack-timeout 45` with automatic `codex://threads/<UUID>` fallback). Install directly via `git clone` into `~/.gemini/config/skills/codex-handoff`.
+让 **Antigravity（哈基米）** 负责总体规划、拆单派发、把过程讲清楚并做独立验收，**Codex 桌面端** 负责实际写码与自测，同时你可以在 Codex 桌面端**全程实时围观**——一句开箱选对话、不抢对话锁、自动适配 Codex 版本升级、默认后台静默唤醒不抢窗口焦点、等待阶段零 Token 消耗。
 
 ---
 
@@ -193,7 +195,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\co
 ```text
 codex-handoff/
 ├── LICENSE                      # MIT 开源许可
-├── README.md                    # 安装、诊断与使用说明
+├── README.md                    # 中文安装、诊断与使用说明
+├── README.en.md                 # English documentation
 ├── SKILL.md                     # Antigravity 自动加载的技能指令
 ├── scripts/
 │   ├── codex_queue.ps1          # Windows 自动探测最新 codex.exe、列出候选对话与安全投递脚本（UTF-8 BOM）
