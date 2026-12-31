@@ -301,7 +301,13 @@ $warned = @($checks | Where-Object { $_.status -eq "warn" }).Count
 $failed = @($checks | Where-Object { $_.status -eq "fail" }).Count
 
 $environmentReady = ($failed -eq 0)
-$canDispatch = $environmentReady -and ($logIntegrity -ne $false) -and (-not $hasActiveJobs) -and ((-not $workspaceChecked) -or $workspaceInitialized)
+if (-not $environmentReady -or ($logIntegrity -eq $false) -or $hasActiveJobs -or ($workspaceChecked -and -not $workspaceInitialized)) {
+    $canDispatch = $false
+} elseif ($workspaceChecked -and ($logIntegrity -eq $true)) {
+    $canDispatch = $true
+} else {
+    $canDispatch = $null
+}
 
 if ($Json) {
     $out = [ordered]@{
@@ -335,7 +341,9 @@ if ($Json) {
     }
     Write-Output ""
     if ($environmentReady) {
-        if (-not $canDispatch) {
+        if ($null -eq $canDispatch) {
+            Write-Output "环境正常，尚未完成工作区或日志完整性校验（通过 $passed / 提示 $warned / 失败 0；can_dispatch=null）"
+        } elseif (-not $canDispatch) {
             Write-Output "环境正常，但当前不可派发新任务（通过 $passed / 提示 $warned / 失败 0；can_dispatch=false）"
         } elseif ($warned -gt 0) {
             Write-Output "准备就绪（通过 $passed / 提示 $warned / 失败 0；can_dispatch=true）"
