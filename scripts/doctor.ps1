@@ -120,6 +120,7 @@ $runCodex = ($Scope -eq "all" -or $Scope -eq "codex")
 $runWorkspace = ($Scope -eq "all" -or $Scope -eq "workspace")
 
 $logIntegrity = $null
+$probeHasCanDispatch = $false
 $hasActiveJobs = $false
 $workspaceChecked = $false
 $workspaceInitialized = $true
@@ -271,7 +272,8 @@ if ($runWorkspace) {
                                 $openJobsList += @($probeObj.pending_review_jobs)
                             }
                         }
-                        $probeBlocksDispatch = ($probeObj.PSObject.Properties.Name -contains "can_dispatch" -and $probeObj.can_dispatch -eq $false)
+                        $probeHasCanDispatch = ($probeObj.PSObject.Properties.Name -contains "can_dispatch")
+                        $probeBlocksDispatch = ($probeHasCanDispatch -and $probeObj.can_dispatch -eq $false)
 
                         if ($openJobsList.Count -eq 0 -and -not $probeBlocksDispatch) {
                             $hasActiveJobs = $false
@@ -303,7 +305,7 @@ $failed = @($checks | Where-Object { $_.status -eq "fail" }).Count
 $environmentReady = ($failed -eq 0)
 if (-not $environmentReady -or ($logIntegrity -eq $false) -or $hasActiveJobs -or ($workspaceChecked -and -not $workspaceInitialized)) {
     $canDispatch = $false
-} elseif ($workspaceChecked -and ($logIntegrity -eq $true)) {
+} elseif ($workspaceChecked -and ($logIntegrity -eq $true) -and $probeHasCanDispatch) {
     $canDispatch = $true
 } else {
     $canDispatch = $null

@@ -36,7 +36,7 @@ flowchart TD
 - **一键环境诊断（`doctor.ps1`）+ 版本漂移检测**：安装或升级 Skill 后，运行 `scripts/doctor.ps1` 即可一次性检查 Codex CLI、`codex queue --resume`、`codex://` 协议、Python 3.10+、UUID 格式、工作区 `task_log.py` 版本匹配（`SCRIPT_VERSION` / `PROTOCOL_VERSION`）、日志完整性与残留活跃任务。
 - **无歧义退出码 + 结构化错误 JSON**：所有成功与异常均输出标准 JSON（含 `ok`、`error_code`、`retryable`、`script_version`、`protocol_version`），彻底区分项目不匹配、任务不存在、日志损坏、权限不足、接单超时与总超时。
 - **自动适配 Codex 升级 + 免反复弹窗**：Windows 下 `scripts/codex_queue.ps1` 按语义版本号自动探测最新 `OpenAI.Codex` AppX 包（含 `WindowsApps` / `PATH` 回退），命令路径固定，首次点一次 **Always Allow** 后，即便 Codex Desktop 自动升级也无需重新授权。
-- **一键恢复监督（`resume`）**：新开对话或上下文压缩重启后，执行 `task_log.py <PROJECT_ID> AUTO resume` 即可一次拿到最新任务号、`root_job`、状态、`next_action`、`can_dispatch`、返工次数 `retry_count` 与建议返工编号 `suggested_rework_job`。
+- **一键恢复监督（`resume`）**：新开对话或上下文压缩重启后，执行 `task_log.py <PROJECT_ID> AUTO resume` 即可一次拿到最新任务号、`root_job`、状态、`next_action`、`can_dispatch`、返工统计（`rework_attempts` / `suggested_rework_job` / 连续 2 次返工失败自动返回 `pause_for_user`）以及分开记录的 `delivery_checks` / `review_checks`；登记任务时也支持可选 `--archive-task` 将本轮完整 `tmp/current_task.md` 归档到 `tmp/handoff/archive/<JOB_ID>.md`。
 - **零权限冲突 + 零 Token 后台等待（`stat()` 指纹缓存）**：交接目录 `<WORKSPACE>/tmp/handoff/` 位于当前项目工作区内，纯 Python 标准库实现，挂机等待零模型额度消耗；`wait` 内置文件 `(size, mtime_ns, ino)` 指纹缓存，文件未变化时跳过重复读盘与 JSON 解析。
 
 ---
@@ -113,17 +113,21 @@ python "<WORKSPACE>\tmp\handoff\task_log.py" 001 AUTO resume
 ```json
 {
   "ok": true,
-  "script_version": "1.3.1",
+  "script_version": "1.3.2",
   "protocol_version": 1,
   "project": "001",
   "job": "PROJ-P1A",
   "root_job": "PROJ-P1A",
   "stage": "done",
   "next_action": "review",
-  "retry_count": 0,
+  "failure_count": 0,
+  "rework_attempts": 0,
+  "max_rework_attempts": 2,
+  "auto_rework_allowed": true,
   "can_dispatch": false,
   "summary": "完成核心模块重构",
-  "checks": "12 passed"
+  "delivery_checks": "12 passed",
+  "review_checks": ""
 }
 ```
 
@@ -149,13 +153,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\co
 ## 状态机、退出码与结构化错误码
 
 - **合法状态流转**：`None → requested → received → running (可选) → done → accepted | changes | cancelled`（活跃状态均可转 `failed` / `cancelled`；`done → cancelled` 作为用户显式跳过验收的出口）。
-- **强约束**：同一项目内存在活跃或待复核任务（`requested` / `received` / `running` / `done`）时，`probe`、`doctor`、`resume` 与 `requested` 统一判定 `can_dispatch: false` 并拒绝新登记（`ACTIVE_JOB_EXISTS`）；写入 `done` 时必须提供非空 `--checks`（否则报 `MISSING_CHECKS`）；加载 `progress.jsonl` 时会全量校验必填字段、任务起始与状态机流转合法性、`done` 校验字段及无并发未结束任务冲突，异常统一返回 `LOG_CORRUPTED`（退出码 `3`）；`HANDOFF.md` 同时保留 `requested` 阶段的原始需求与原始验收标准（`--checks`）。
+- **强约束**：同一项目内存在活跃或待复核任务（`requested` / `received` / `running` / `done`）时，`probe`、`doctor`、`resume` 与 `requested` 统一判定 `can_dispatch: false` 并拒绝新登记（`ACTIVE_JOB_EXISTS`）；写入 `done` 与 `accepted` 均须提供非空 `--checks`（否则报 `MISSING_CHECKS`）；加载 `progress.jsonl` 时会全量校验必填字段类型、任务起始与状态机流转合法性及 `done` 校验字段，异常统一返回 `LOG_CORRUPTED`（退出码 `3`）；`HANDOFF.md` 同时保留 `requested` 阶段的原始需求与原始验收标准（`--checks`）。
 - **结构化错误示例**：
 
 ```json
 {
   "ok": false,
-  "script_version": "1.3.1",
+  "script_version": "1.3.2",
   "protocol_version": 1,
   "error_code": "PROJECT_MISMATCH",
   "error": "独立脚本已绑定项目 001，收到 002",
@@ -190,7 +194,7 @@ codex-handoff/
 ├── scripts/
 │   ├── codex_queue.ps1          # Windows 自动探测最新 codex.exe 并安全投递的包装脚本（UTF-8 BOM）
 │   ├── doctor.ps1               # Windows 一键/分域环境与工作区版本自检脚本（UTF-8 BOM）
-│   └── task_log_template.py     # 纯标准库项目交接日志脚本模板（v1.3.1, protocol v1）
+│   └── task_log_template.py     # 纯标准库项目交接日志脚本模板（v1.3.2, protocol v1）
 └── tests/
     └── test_task_log.py         # task_log_template.py 完整回归单元测试
 ```

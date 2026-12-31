@@ -50,7 +50,7 @@ class TaskLogTemplateTests(unittest.TestCase):
         self.assertEqual(data["event_count"], 0)
         self.assertEqual(data["active_jobs"], [])
         self.assertEqual(data["protocol_version"], 1)
-        self.assertEqual(data["script_version"], "1.3.1")
+        self.assertEqual(data["script_version"], "1.3.2")
         self.assertEqual(data["open_jobs"], [])
         self.assertEqual(data["pending_review_jobs"], [])
         self.assertTrue(data["can_dispatch"])
@@ -152,6 +152,14 @@ class TaskLogTemplateTests(unittest.TestCase):
         self.assertEqual(code, 0)
 
         code, err, _ = self.run_cli("001", "JOB-A", "done", "Missing checks")
+        self.assertEqual(code, 3)
+        self.assertFalse(err["ok"])
+        self.assertEqual(err["error_code"], "MISSING_CHECKS")
+
+        # accepted without --checks must ALSO fail.
+        code, _, _ = self.run_cli("001", "JOB-A", "done", "Has checks", "--checks", "ok")
+        self.assertEqual(code, 0)
+        code, err, _ = self.run_cli("001", "JOB-A", "accepted", "Forgot checks")
         self.assertEqual(code, 3)
         self.assertFalse(err["ok"])
         self.assertEqual(err["error_code"], "MISSING_CHECKS")
@@ -373,8 +381,10 @@ class TaskLogTemplateTests(unittest.TestCase):
         self.assertEqual(data["next_action"], "review")
         self.assertFalse(data["can_dispatch"])
         self.assertEqual(data["summary"], "Done feature")
-        self.assertEqual(data["checks"], "10 passed")
-        self.assertEqual(data["retry_count"], 0)
+        self.assertEqual(data["delivery_checks"], "10 passed")
+        self.assertEqual(data["review_checks"], "")
+        self.assertEqual(data["failure_count"], 0)
+        self.assertEqual(data["rework_attempts"], 0)
 
         # probe and requested MUST agree with resume while FEAT-1 is still awaiting review (done).
         code, pdata, _ = self.run_cli("001", "INIT", "probe")
@@ -386,33 +396,43 @@ class TaskLogTemplateTests(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertEqual(blocked["error_code"], "ACTIVE_JOB_EXISTS")
 
-        # changes -> rework, retry_count=1, suggested_rework_job=FEAT-1-FIX1
-        self.run_cli("001", "FEAT-1", "changes", "Fix edge case")
+        # Original job FEAT-1 fails review -> failure_count=1, rework_attempts=0, allow 1st rework FEAT-1-FIX1
+        self.run_cli("001", "FEAT-1", "changes", "Fix edge case", "--checks", "Edge test failed")
         code, data, _ = self.run_cli("001", "AUTO", "resume")
         self.assertEqual(data["stage"], "changes")
         self.assertEqual(data["next_action"], "rework")
-        self.assertEqual(data["retry_count"], 1)
+        self.assertEqual(data["failure_count"], 1)
+        self.assertEqual(data["rework_attempts"], 0)
+        self.assertTrue(data["auto_rework_allowed"])
         self.assertEqual(data["suggested_rework_job"], "FEAT-1-FIX1")
+        self.assertEqual(data["delivery_checks"], "10 passed")
+        self.assertEqual(data["review_checks"], "Edge test failed")
         self.assertTrue(data["can_dispatch"])
 
-        # Second failure on FEAT-1-FIX1 -> retry_count=2, suggested_rework_job=FEAT-1-FIX2
+        # 1st rework FEAT-1-FIX1 fails -> failure_count=2, rework_attempts=1, allow 2nd rework FEAT-1-FIX2
         self.run_cli("001", "FEAT-1-FIX1", "requested", "Fix edge case 1", "--checks", "11 passed")
         self.run_cli("001", "FEAT-1-FIX1", "received", "Fixing 1")
         self.run_cli("001", "FEAT-1-FIX1", "done", "Fixed 1", "--checks", "11 passed")
         self.run_cli("001", "FEAT-1-FIX1", "changes", "Still failing")
         code, data, _ = self.run_cli("001", "AUTO", "resume")
-        self.assertEqual(data["retry_count"], 2)
+        self.assertEqual(data["failure_count"], 2)
+        self.assertEqual(data["rework_attempts"], 1)
+        self.assertTrue(data["auto_rework_allowed"])
+        self.assertEqual(data["next_action"], "rework")
         self.assertEqual(data["suggested_rework_job"], "FEAT-1-FIX2")
 
-        # Even if a nested suffix like FEAT-1-FIX1-FIX1 is used, retry_count must accumulate to 3 (never reset to 1).
+        # 2nd rework (even with nested suffix FEAT-1-FIX1-FIX1) fails -> rework_attempts=2 -> pause_for_user!
         self.run_cli("001", "FEAT-1-FIX1-FIX1", "requested", "Fix edge case 2", "--checks", "11 passed")
         self.run_cli("001", "FEAT-1-FIX1-FIX1", "received", "Fixing 2")
         self.run_cli("001", "FEAT-1-FIX1-FIX1", "done", "Fixed 2", "--checks", "11 passed")
         self.run_cli("001", "FEAT-1-FIX1-FIX1", "changes", "Third failure")
         code, data, _ = self.run_cli("001", "AUTO", "resume")
         self.assertEqual(data["root_job"], "FEAT-1")
-        self.assertEqual(data["retry_count"], 3)
-        self.assertEqual(data["suggested_rework_job"], "FEAT-1-FIX3")
+        self.assertEqual(data["failure_count"], 3)
+        self.assertEqual(data["rework_attempts"], 2)
+        self.assertFalse(data["auto_rework_allowed"])
+        self.assertEqual(data["next_action"], "pause_for_user")
+        self.assertNotIn("suggested_rework_job", data)
 
         # Verify explicit escape hatch: done -> cancelled allows moving on cleanly.
         self.run_cli("001", "FEAT-1-FIX3", "requested", "Final attempt", "--checks", "11 passed")
@@ -425,6 +445,70 @@ class TaskLogTemplateTests(unittest.TestCase):
         self.assertEqual(data["stage"], "cancelled")
         self.assertEqual(data["next_action"], "stopped")
         self.assertTrue(data["can_dispatch"])
+
+    def test_stage_non_string_returns_log_corrupted_and_long_rework_id_fits_64_chars(self):
+        # Non-string stage (list) must raise LOG_CORRUPTED, not INTERNAL_ERROR (unhashable TypeError).
+        log_file = self.handoff_dir / "progress.jsonl"
+        bad_row = {
+            "project": "001",
+            "job": "JOB-TYPE",
+            "seq": 1,
+            "at": "2026-12-31T10:00:00+08:00",
+            "stage": ["requested"],
+            "text": "Bad stage type",
+        }
+        log_file.write_text(json.dumps(bad_row) + "\n", encoding="utf-8")
+        code, data, _ = self.run_cli("001", "INIT", "probe")
+        self.assertEqual(code, 3)
+        self.assertEqual(data["error_code"], "LOG_CORRUPTED")
+
+        # 60-char job ID rework suggestion must stay <= 64 chars and be accepted by requested.
+        log_file.unlink()
+        long_job = "J" * 60
+        self.run_cli("001", long_job, "requested", "Long job", "--checks", "ok")
+        self.run_cli("001", long_job, "received", "Got it")
+        self.run_cli("001", long_job, "done", "Done", "--checks", "ok")
+        self.run_cli("001", long_job, "changes", "Fix")
+        code, rdata, _ = self.run_cli("001", "AUTO", "resume")
+        self.assertEqual(code, 0)
+        rework_id = rdata["suggested_rework_job"]
+        self.assertLessEqual(len(rework_id), 64)
+        self.assertTrue(rework_id.endswith("-FIX1"))
+        code, req, _ = self.run_cli("001", rework_id, "requested", "Rework long job", "--checks", "ok")
+        self.assertEqual(code, 0)
+        self.assertTrue(req["ok"])
+
+    def test_optional_archive_task_flag_and_legacy_done_overlap_replay(self):
+        # Without --archive-task, archive/ directory is NOT created.
+        task_md = self.workspace / "tmp" / "current_task.md"
+        task_md.write_text("# Task Brief\nFull spec details here.\n", encoding="utf-8")
+        code, data, _ = self.run_cli("001", "JOB-NOARCH", "requested", "No archive", "--checks", "ok")
+        self.assertEqual(code, 0)
+        self.assertNotIn("task_archive", data)
+        self.assertFalse((self.handoff_dir / "archive").exists())
+        self.run_cli("001", "JOB-NOARCH", "cancelled", "Done testing")
+
+        # With --archive-task, current_task.md is archived cleanly.
+        code, data, _ = self.run_cli("001", "JOB-ARCH", "requested", "With archive", "--checks", "ok", "--archive-task")
+        self.assertEqual(code, 0)
+        self.assertEqual(data["task_archive"], "archive/JOB-ARCH.md")
+        archived = self.handoff_dir / "archive" / "JOB-ARCH.md"
+        self.assertTrue(archived.exists())
+        self.assertIn("Full spec details here.", archived.read_text(encoding="utf-8"))
+
+        # Legacy log where job A was done when job B started still replays cleanly (not LOG_CORRUPTED).
+        legacy_rows = [
+            {"project": "001", "job": "OLD-A", "seq": 1, "at": "2026-12-31T10:00:00+08:00", "stage": "requested", "text": "A"},
+            {"project": "001", "job": "OLD-A", "seq": 2, "at": "2026-12-31T10:01:00+08:00", "stage": "received", "text": "A"},
+            {"project": "001", "job": "OLD-A", "seq": 3, "at": "2026-12-31T10:02:00+08:00", "stage": "done", "text": "A", "checks": "ok"},
+            {"project": "001", "job": "OLD-B", "seq": 4, "at": "2026-12-31T10:03:00+08:00", "stage": "requested", "text": "B"},
+            {"project": "001", "job": "OLD-A", "seq": 5, "at": "2026-12-31T10:04:00+08:00", "stage": "accepted", "text": "A ok", "checks": "ok"},
+        ]
+        (self.handoff_dir / "progress.jsonl").write_text("\n".join(json.dumps(r) for r in legacy_rows) + "\n", encoding="utf-8")
+        code, pdata, _ = self.run_cli("001", "INIT", "probe")
+        self.assertEqual(code, 0)
+        self.assertTrue(pdata["log_ok"])
+        self.assertFalse(pdata["can_dispatch"])
 
     def test_wait_skips_reparsing_when_file_stat_unchanged_and_wakes_on_update(self):
         self.run_cli("001", "JOB-CACHE", "requested", "Check wait cache")

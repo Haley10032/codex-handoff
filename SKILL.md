@@ -105,8 +105,9 @@ Act directly on the returned `next_action`:
 - `"wait_or_wake"` (`requested`) → Run `wait --ack-timeout 45 --timeout 1800`; if exit `4`, wake once via `-WakeOnly` (never re-queue).
 - `"wait"` (`received` / `running`) → Resume background `wait --timeout 1800` and end turn.
 - `"review"` (`done`) → Run independent verification (inspect changes + run tests), then record `accepted` or `changes` (or `cancelled` if the user explicitly asks to skip review).
-- `"dispatch_next"` (`accepted` / `empty`) → Do **NOT** re-verify the accepted job; read the summary and proceed to the next milestone.
-- `"rework"` (`changes`) → If `retry_count >= 2`, pause and report to the user before further rework; otherwise dispatch the rework job using `suggested_rework_job` (e.g. `<ROOT_JOB>-FIX1`, `<ROOT_JOB>-FIX2` — never nest `-FIX1-FIX1`).
+- `"dispatch_next"` (`accepted` / `empty`) → Do **NOT** re-verify the accepted job; if all user-approved phases are complete, stop and report to the user (never invent extra unrequested milestones).
+- `"rework"` (`changes`, `auto_rework_allowed: true`) → Dispatch the rework job using `suggested_rework_job` (e.g. `<ROOT_JOB>-FIX1`, `<ROOT_JOB>-FIX2` — never nest `-FIX1-FIX1`).
+- `"pause_for_user"` (`changes`, `rework_attempts >= 2`) → Pause and report to the user before further rework.
 - `"report_failure"` (`failed`) → Report failure summary/logs to the user.
 - `"stopped"` (`cancelled`) → Stay stopped unless the user asks to restart.
 
@@ -156,6 +157,7 @@ Include:
 ```powershell
 & "<PYTHON_EXE>" -B "<WORKSPACE>\tmp\handoff\task_log.py" <PROJECT_ID> <JOB_ID> requested "<summary>" --checks "<acceptance criteria>"
 ```
+*(Optional: add `--archive-task` to copy `<WORKSPACE>\tmp\current_task.md` into `<WORKSPACE>\tmp\handoff\archive\<JOB_ID>.md` for long-term per-round reference.)*
 (`task_log.py` blocks registering a new job with `ACTIVE_JOB_EXISTS` if another
 job in the same project is still `requested`, `received`, `running`, or `done`
 awaiting review.)
@@ -198,21 +200,22 @@ Always inspect the exit code, `stage`, and structured JSON (`ok`, `error_code`, 
 - `3` (`PROJECT_MISMATCH`, `JOB_NOT_FOUND`, `LOG_CORRUPTED`, `PERMISSION_DENIED`, `INVALID_ARGUMENT`, `INVALID_TRANSITION`, `ACTIVE_JOB_EXISTS`, `MISSING_CHECKS`) → stop and handle the exact `error_code` directly (never confuse with timeout or ack-timeout).
 
 ### 6. Record Outcome & Advance (Sandboxed)
-- **Pass**:
+- **Pass** (`--checks` is required for `accepted` too):
   ```powershell
   & "<PYTHON_EXE>" -B "<WORKSPACE>\tmp\handoff\task_log.py" <PROJECT_ID> <JOB_ID> accepted "<review summary>" --checks "<independent test counts>"
   ```
-  Then immediately proceed to the next phase (Step 1 → Step 4).
+  Proceed to the next user-approved phase (Step 1 → Step 4), or stop and report if all approved phases are complete.
 - **Needs fixes**:
   ```powershell
   & "<PYTHON_EXE>" -B "<WORKSPACE>\tmp\handoff\task_log.py" <PROJECT_ID> <JOB_ID> changes "<exact defects to fix>"
   ```
-  Use flat rework naming `<ROOT_JOB>-FIX1`, `<ROOT_JOB>-FIX2`, ... (see `suggested_rework_job` from `resume`; never nest `-FIX1-FIX1`). After 2 consecutive failed rework attempts (`retry_count >= 2`), pause and report to the user instead of auto-retrying indefinitely.
+  Use flat rework naming `<ROOT_JOB>-FIX1`, `<ROOT_JOB>-FIX2` (see `suggested_rework_job` from `resume`; never nest `-FIX1-FIX1`). After 2 failed rework attempts (`rework_attempts >= 2`, `next_action: "pause_for_user"`), pause and report to the user.
+- **Cancelling an in-progress job**: Because `codex queue` cannot kill a running Codex turn, ask the user to click Stop in Codex Desktop first before recording `cancelled`.
 
 ## State Machine & Useful Commands
 
 - Valid transitions: `None → requested → received → running (optional) → done → accepted | changes | cancelled` (active states may also transition to `failed` / `cancelled`; `done → cancelled` lets the user explicitly skip review).
-- `done` requires non-empty `--checks`.
+- Both `done` and `accepted` require non-empty `--checks`.
 - Inspect state: `task_log.py <PROJECT_ID> <JOB_ID> status`
 - One-command resume snapshot: `task_log.py <PROJECT_ID> AUTO resume`
 - Rebuild `HANDOFF.md` from `progress.jsonl`: `task_log.py <PROJECT_ID> <JOB_ID> rebuild`

@@ -11,13 +11,15 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import sys
 import tempfile
 import time
 
-SCRIPT_VERSION = "1.3.1"
+SCRIPT_VERSION = "1.3.2"
 PROTOCOL_VERSION = 1
+MAX_REWORK_ATTEMPTS = 2
 
 LOCAL_PROJECT = "001"  # Change to your 3-digit project ID when copying to a project.
 JOB_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
@@ -193,6 +195,7 @@ def events(folder: Path, project: str | None = None):
         if (
             row.get("project") != expected_project
             or row.get("seq") != index
+            or not isinstance(stage, str)
             or stage not in LABEL
             or not isinstance(job, str)
             or not JOB_RE.fullmatch(job)
@@ -239,10 +242,10 @@ def events(folder: Path, project: str | None = None):
                 found_stage=stage,
                 file=str(file),
             )
-        if stage == "requested" and any(s in OPEN for s in latest.values()):
+        if stage == "requested" and any(s in ACTIVE for s in latest.values()):
             raise HandoffError(
                 "LOG_CORRUPTED",
-                f"日志第 {index} 行在已有未结束或待复核任务时新开了任务 {job}",
+                f"日志第 {index} 行在已有未结束任务时新开了任务 {job}",
                 line=index,
                 job=job,
                 file=str(file),
@@ -350,13 +353,13 @@ def render(folder: Path, rows):
         Path(tmp).unlink(missing_ok=True)
 
 
-def record(folder: Path, job: str, stage: str, text: str, *, project: str, **details):
+def record(folder: Path, job: str, stage: str, text: str, *, project: str, archive_task: bool = False, **details):
     if not JOB_RE.fullmatch(job):
         raise HandoffError("INVALID_JOB_ID", "任务编号只用字母、数字、短横线和下划线，最多 64 字符", job=job)
     if not text.strip() or stage not in LABEL:
         raise HandoffError("INVALID_ARGUMENT", "请填写状态与摘要")
-    if stage == "done" and not (details.get("checks") or "").strip():
-        raise HandoffError("MISSING_CHECKS", "交付时请填写 --checks，未测试时说明原因", job=job)
+    if stage in ("done", "accepted") and not (details.get("checks") or "").strip():
+        raise HandoffError("MISSING_CHECKS", f"{stage} 时请填写 --checks（文档或人工任务请写明复核项）", job=job)
     with writer(folder):
         rows = events(folder, project=project)
         latest = {e["job"]: e["stage"] for e in rows}
@@ -378,6 +381,18 @@ def record(folder: Path, job: str, stage: str, text: str, *, project: str, **det
                 pending_review_jobs=pending_review_jobs_from(rows),
                 open_jobs=open_jobs,
             )
+        archived_rel = None
+        if stage == "requested" and archive_task:
+            src_task = folder.parents[1] / "tmp" / "current_task.md"
+            if src_task.is_file():
+                checked_path(src_task)
+                arch_dir = folder / "archive"
+                checked_path(arch_dir)
+                arch_dir.mkdir(exist_ok=True)
+                dst_task = arch_dir / f"{job}.md"
+                checked_path(dst_task)
+                shutil.copyfile(src_task, dst_task)
+                archived_rel = f"archive/{job}.md"
         e = dict(
             project=project,
             job=job,
@@ -386,6 +401,7 @@ def record(folder: Path, job: str, stage: str, text: str, *, project: str, **det
             stage=stage,
             text=text.strip(),
             **{k: v for k, v in details.items() if v},
+            **({"task_archive": archived_rel} if archived_rel else {}),
         )
         with (folder / "progress.jsonl").open("ab") as f:
             f.write((json.dumps(e, ensure_ascii=False) + "\n").encode("utf-8"))
@@ -418,6 +434,13 @@ def _base_job_id(job: str) -> str:
     return FIX_SUFFIX_RE.sub("", job)
 
 
+def _make_rework_job_id(root_job: str, attempt_num: int) -> str:
+    suffix = f"-FIX{attempt_num}"
+    max_root_len = 64 - len(suffix)
+    trimmed = root_job[:max_root_len].rstrip("-_") or root_job[:max_root_len]
+    return f"{trimmed}{suffix}"
+
+
 def resume(folder: Path, project: str):
     rows = events_with_grace(folder, project=project)
     if not rows:
@@ -428,11 +451,16 @@ def resume(folder: Path, project: str):
                 root_job=None,
                 stage="empty",
                 next_action="dispatch_next",
-                retry_count=0,
+                failure_count=0,
+                rework_attempts=0,
+                max_rework_attempts=MAX_REWORK_ATTEMPTS,
+                auto_rework_allowed=True,
                 can_dispatch=True,
                 event_count=0,
                 summary="尚无历史任务记录，可直接规划并派发首个任务。",
                 checks="",
+                delivery_checks="",
+                review_checks="",
                 folder=str(folder),
             )
         )
@@ -443,35 +471,50 @@ def resume(folder: Path, project: str):
     stage = last["stage"]
     root_job = _base_job_id(target_job)
     latest_by_job = {e["job"]: e["stage"] for e in rows}
-    retry_count = sum(
-        1
-        for j, st in latest_by_job.items()
+    failed_family = [
+        j for j, st in latest_by_job.items()
         if _base_job_id(j) == root_job and st in ("changes", "failed")
-    )
-    delivery = task_rows[-2] if stage in ("accepted", "changes") and len(task_rows) >= 2 else None
-    checks = last.get("checks") or (delivery.get("checks", "") if delivery else "")
-    files = last.get("files") or (delivery.get("files", "") if delivery else "")
-    risks = last.get("risks") or (delivery.get("risks", "") if delivery else "")
+    ]
+    failure_count = len(failed_family)
+    rework_attempts = sum(1 for j in failed_family if j != root_job)
+    auto_rework_allowed = rework_attempts < MAX_REWORK_ATTEMPTS
+
+    done_row = next((e for e in reversed(task_rows) if e["stage"] == "done"), None)
+    delivery_checks = done_row.get("checks", "") if done_row else ""
+    review_checks = last.get("checks", "") if stage in ("accepted", "changes") else ""
+    checks = review_checks or delivery_checks or last.get("checks", "")
+    files = last.get("files") or (done_row.get("files", "") if done_row else "")
+    risks = last.get("risks") or (done_row.get("risks", "") if done_row else "")
+
+    next_action = RESUME_NEXT_ACTION[stage]
+    if stage == "changes" and not auto_rework_allowed:
+        next_action = "pause_for_user"
+
     payload = dict(
         project=project,
         job=target_job,
         root_job=root_job,
         stage=stage,
-        next_action=RESUME_NEXT_ACTION[stage],
-        retry_count=retry_count,
+        next_action=next_action,
+        failure_count=failure_count,
+        rework_attempts=rework_attempts,
+        max_rework_attempts=MAX_REWORK_ATTEMPTS,
+        auto_rework_allowed=auto_rework_allowed,
         can_dispatch=(len(open_jobs) == 0),
         event_count=len(rows),
         at=last["at"],
         summary=last["text"],
         checks=checks,
+        delivery_checks=delivery_checks,
+        review_checks=review_checks,
         files=files,
         risks=risks,
         original_request=task_rows[0]["text"],
         original_checks=task_rows[0].get("checks", ""),
         folder=str(folder),
     )
-    if stage == "changes":
-        payload["suggested_rework_job"] = f"{root_job}-FIX{retry_count}"
+    if stage == "changes" and auto_rework_allowed:
+        payload["suggested_rework_job"] = _make_rework_job_id(root_job, rework_attempts + 1)
     return with_meta(payload)
 
 
@@ -565,6 +608,7 @@ def main():
         p.add_argument("--" + field)
     p.add_argument("--timeout", type=float, default=1800)
     p.add_argument("--ack-timeout", type=float, default=45)
+    p.add_argument("--archive-task", action="store_true")
 
     base = Path(__file__).resolve().parent
     code = 0
@@ -602,6 +646,7 @@ def main():
                 a.action,
                 a.text,
                 project=project,
+                archive_task=a.archive_task,
                 files=a.files,
                 checks=a.checks,
                 risks=a.risks,
