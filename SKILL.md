@@ -33,33 +33,42 @@ authorized.
    the exact same wrapper command every round so the user's "Always Allow"
    approval persists even after Codex Desktop auto-updates.
 4. **Minimize `BypassSandbox: true`.**
-   Only the single dispatch command needs `BypassSandbox: true` (to resolve
-   Codex Desktop and reach its local queue database). Run all `task_log.py`
-   commands and local tests inside the standard sandbox (`BypassSandbox: false`).
-   Never chain dispatch with other commands.
+   Only the single dispatch command (or `doctor.ps1` when probing `codex.exe`)
+   needs `BypassSandbox: true`. Run all `task_log.py` commands and local tests
+   inside the standard sandbox (`BypassSandbox: false`). Never chain dispatch
+   with other commands.
 5. **Never poll while waiting.**
-   Launch `task_log.py ... wait --timeout 1800` as a background command
-   (`WaitMsBeforeAsync: 500`, `NotificationTimeoutSeconds: 1810`), report brief
-   status to the user, and end your turn. The system wakes you automatically
-   when Codex writes `done`.
+   Launch `task_log.py ... wait --ack-timeout 45 --timeout 1800` as a background
+   command (`WaitMsBeforeAsync: 500`, `NotificationTimeoutSeconds: 1810`),
+   report brief status to the user, and end your turn. The system wakes you
+   automatically when Codex writes `done`.
 6. **Never trust a `done` receipt blindly.**
    Always inspect key changed files and independently run the test suite before
    recording `accepted`.
 7. **Never delete `.writer.lock` or double-dispatch.**
-   If a command errors, run `status` and `probe` first to inspect state.
+   If a command fails, inspect the structured JSON `error_code` and run `status`
+   or `probe` first before taking action.
 
 ## Auto-Discovering Tool Paths (Check Before Asking User)
 
 Discover tool paths automatically on the local machine before asking the user:
 
 ### Windows (PowerShell 5.1)
+- **One-Click Environment Diagnostics (`doctor.ps1`)**:
+  [doctor.ps1](./scripts/doctor.ps1) verifies Codex CLI discovery, `codex queue`
+  + `--resume` support, `codex://` protocol registration, Python 3.10+ runtime,
+  UUID format, workspace `task_log.py` version drift (`SCRIPT_VERSION` /
+  `PROTOCOL_VERSION`), log integrity, and active-job state:
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File "<SKILL_DIR>\scripts\doctor.ps1" -Workspace "<WORKSPACE>" -Thread <THREAD_UUID>
+  ```
+  *(Pass `-Json` for machine-readable output.)*
 - **Version-Proof Codex Dispatch Wrapper (Recommended)**:
-  [codex_queue.ps1](./scripts/codex_queue.ps1) inside this skill's `scripts/`
-  directory (e.g. `%USERPROFILE%\.gemini\config\skills\codex-handoff\scripts\codex_queue.ps1`).
-  It resolves the latest installed `OpenAI.Codex` package via `Get-AppxPackage`
-  (semantic version sort), falling back to `WindowsApps` glob and `PATH`
-  (`codex.exe` / `codex.cmd` / `codex`), normalizes `-Workspace` to an absolute
-  path, verifies `tmp\current_task.md` exists, and dispatches via `codex queue`.
+  [codex_queue.ps1](./scripts/codex_queue.ps1) resolves the latest installed
+  `OpenAI.Codex` package via `Get-AppxPackage` (semantic version sort), falling
+  back to `WindowsApps` glob and `PATH` (`codex.exe` / `codex.cmd` / `codex`),
+  normalizes `-Workspace` to an absolute path, verifies `tmp\current_task.md`
+  exists, and dispatches via `codex queue --resume`.
   *(Test resolution outside sandbox anytime with `-ResolveOnly`.)*
 - **Discover `<PYTHON_EXE>`** (for `task_log.py` and `wait` inside the standard
   sandbox; never try to reach another workspace's `.venv`):
@@ -96,7 +105,7 @@ If `<WORKSPACE>/tmp/handoff/task_log.py` does not exist yet:
 2. Set `LOCAL_PROJECT = '<PROJECT_ID>'` near the top of that copied file (e.g.
    `'001'`).
 3. Ensure `<WORKSPACE>/tmp/` is NOT committed into the project's Git repo.
-4. Verify sandbox write access without appending a record:
+4. Verify sandbox write access and log integrity without appending a record:
    ```powershell
    # Windows PowerShell
    & "<PYTHON_EXE>" -B "<WORKSPACE>\tmp\handoff\task_log.py" <PROJECT_ID> INIT probe
@@ -105,7 +114,7 @@ If `<WORKSPACE>/tmp/handoff/task_log.py` does not exist yet:
    # macOS / Linux
    "<PYTHON_EXE>" -B "<WORKSPACE>/tmp/handoff/task_log.py" <PROJECT_ID> INIT probe
    ```
-   Expect `{"folder": "...", "project": "...", "writable": true}`.
+   Expect `{"ok": true, "writable": true, "log_ok": true, "protocol_version": 1, ...}`.
 
 ## Standard 6-Step Delivery Loop
 
@@ -125,8 +134,8 @@ Include:
 ```powershell
 & "<PYTHON_EXE>" -B "<WORKSPACE>\tmp\handoff\task_log.py" <PROJECT_ID> <JOB_ID> requested "<summary>" --checks "<acceptance criteria>"
 ```
-(`task_log.py` blocks registering a new job if another job in the same project
-is still `requested`, `received`, or `running`.)
+(`task_log.py` blocks registering a new job with `ACTIVE_JOB_EXISTS` if another
+job in the same project is still `requested`, `received`, or `running`.)
 
 ### 3. Dispatch via Fixed Auto-Detect Wrapper (`BypassSandbox: true`, standalone command)
 Keep this exact literal command shape across rounds (substitute the actual
@@ -151,18 +160,19 @@ Tell the user the task was queued and stop calling tools until the background
 task notification arrives.
 
 ### 5. Independently Verify Upon Wakeup
-- Check `wait` exit code:
-  - `0` = `done` or `accepted` → proceed to independent verification;
-  - `4` = `ack_timed_out: true` (still stuck in `requested` after 45s even after silent `--resume`) → **DO NOT re-queue!** On Windows, automatically wake the thread in Codex Desktop once using:
-    ```powershell
-    powershell -NoProfile -ExecutionPolicy Bypass -File "<SKILL_DIR>\scripts\codex_queue.ps1" -WakeOnly -Thread <THREAD_UUID>
-    ```
-    (`BypassSandbox: true`, opens `codex://threads/<THREAD_UUID>` without queuing a duplicate message), then resume `task_log.py ... wait --ack-timeout 45 --timeout 1800` (if it still times out a second time, pause and notify the user);
-  - `1` = `failed`/`cancelled`/`changes`;
-  - `2` = overall timeout (`timed_out: true`);
-  - `3` = lock/permission/validation error.
-- Read key changed files, check for redline violations, and run the full test
-  suite yourself in the standard sandbox.
+Always inspect both the exit code and structured JSON (`ok`, `error_code`, `retryable`):
+- `0` (`ok: true`, `stage: done|accepted`) → proceed to independent verification;
+- `4` (`error_code: ACK_TIMEOUT`, `retryable: true`) → **DO NOT re-queue!** On Windows, automatically wake the thread in Codex Desktop once using:
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File "<SKILL_DIR>\scripts\codex_queue.ps1" -WakeOnly -Thread <THREAD_UUID>
+  ```
+  (`BypassSandbox: true`, opens `codex://threads/<THREAD_UUID>` without queuing a duplicate message), then resume `task_log.py ... wait --ack-timeout 45 --timeout 1800` (if it still times out a second time, pause and notify the user);
+- `1` (`TASK_FAILED` / `TASK_CANCELLED` / `CHANGES_REQUESTED`) → inspect failure or dispatch a fix job;
+- `2` (`WAIT_TIMEOUT`, `retryable: true`) → Codex accepted the job but exceeded overall `--timeout`; inspect progress before deciding whether to keep waiting;
+- `3` (`PROJECT_MISMATCH`, `JOB_NOT_FOUND`, `LOG_CORRUPTED`, `PERMISSION_DENIED`, `INVALID_ARGUMENT`, `INVALID_TRANSITION`, `ACTIVE_JOB_EXISTS`, `MISSING_CHECKS`) → stop and handle the exact `error_code` directly (never confuse with timeout or ack-timeout).
+
+Read key changed files, check for redline violations, and run the full test
+suite yourself in the standard sandbox.
 
 ### 6. Record Outcome & Advance (Sandboxed)
 - **Pass**:

@@ -6,7 +6,7 @@
 
 让 **Antigravity** 负责总体规划、拆单派发与独立验收，**Codex 桌面端** 负责实际写码与自测，同时你可以在 Codex 桌面端**全程实时围观**——不抢对话锁、自动适配 Codex 版本升级、默认后台静默唤醒不抢窗口焦点、等待阶段零 Token 消耗。
 
-> **English TL;DR:** An [Antigravity](https://antigravity.google/) skill for supervising an open **Codex Desktop** conversation UUID using `codex queue --resume`, a workspace-local `tmp/handoff/` JSONL + Markdown journal, automatic Windows Codex CLI version discovery (`scripts/codex_queue.ps1`), and zero-token background `wait` wakeups (`--ack-timeout 45` with automatic `codex://threads/<UUID>` fallback). Install directly via `git clone` into `~/.gemini/config/skills/codex-handoff`.
+> **English TL;DR:** An [Antigravity](https://antigravity.google/) skill for supervising an open **Codex Desktop** conversation UUID using `codex queue --resume`, a workspace-local `tmp/handoff/` JSONL + Markdown journal with unambiguous structured error codes (`SCRIPT_VERSION` / `PROTOCOL_VERSION`), one-click environment diagnostics (`scripts/doctor.ps1`), automatic Windows Codex CLI discovery (`scripts/codex_queue.ps1`), and zero-token background `wait` wakeups (`--ack-timeout 45` with automatic `codex://threads/<UUID>` fallback). Install directly via `git clone` into `~/.gemini/config/skills/codex-handoff`.
 
 ---
 
@@ -17,7 +17,7 @@ flowchart TD
     A[Antigravity 规划并覆写 tmp/current_task.md] --> B[task_log.py 登记 requested]
     B --> C[codex_queue.ps1 执行 codex queue --resume]
     C --> D[后台运行 task_log.py wait --ack-timeout 45]
-    D -->|45秒内未接单 exit 4| E[仅调用 -WakeOnly 拉起 codex://threads/UUID]
+    D -->|45秒内未接单 exit 4 / ACK_TIMEOUT| E[仅调用 -WakeOnly 拉起 codex://threads/UUID]
     E --> D
     D -->|Codex 写入 received → done exit 0| F[Antigravity 醒来独立审码 + 跑测试]
     F -->|通过| G[task_log.py 写入 accepted 并推进下一阶段]
@@ -31,11 +31,12 @@ flowchart TD
 - **不抢对话锁**：使用 `codex queue --thread <UUID>` 投递消息，避开 Windows 下 `codex exec resume` 的 Active Writer 锁冲突（`code -32600`），Codex 桌面端保持打开即可自动接单。
 - **三层防卡死 + 默认不抢焦点**：
   1. **静默后台唤醒（默认）**：`scripts/codex_queue.ps1` 默认带 `--resume`，优先通过本地 daemon 后台拉起目标线程，**不弹出窗口、不打断当前打字**；
-  2. **45 秒接单兜底监测**：`task_log.py wait --ack-timeout 45` 若 45 秒内仍停在 `requested`，会以退出码 `4` 提前唤醒 Antigravity；
+  2. **45 秒接单兜底监测**：`task_log.py wait --ack-timeout 45` 若 45 秒内仍停在 `requested`，会以退出码 `4`（`ACK_TIMEOUT`）提前唤醒 Antigravity；
   3. **仅唤醒不重派**：Antigravity 收到退出码 `4` 后，自动执行 `codex_queue.ps1 -WakeOnly -Thread <UUID>`（仅打开 `codex://threads/<UUID>`，绝不重复投递消息）并继续等待。
-- **自动适配 Codex 升级 + 免反复弹窗**：Windows 下内置 `scripts/codex_queue.ps1` 包装脚本，自动按语义版本号查找最新 `OpenAI.Codex` AppX 包（并支持 `WindowsApps` 目录与 `PATH` 回退），同时预检 `tmp\current_task.md` 存在后再投递。命令路径固定，首次点一次 **Always Allow** 后，即便 Codex Desktop 自动升级也无需重新授权。
-- **零权限冲突**：交接目录 `<WORKSPACE>/tmp/handoff/` 位于当前项目工作区内，双方沙箱均可直接读写；使用操作系统级文件锁（Windows `msvcrt` / POSIX `fcntl`）保护追加日志并原子更新 `HANDOFF.md`。
-- **零 Token 后台等待**：`task_log.py wait` 为纯 Python 标准库脚本（零第三方依赖），挂机等待期间完全不消耗模型额度，收到 `done` 后自动唤醒 Antigravity 独立验收。
+- **一键环境诊断（`doctor.ps1`）+ 版本漂移检测**：安装或升级 Skill 后，运行 `scripts/doctor.ps1` 即可一次性检查 Codex CLI、`codex queue --resume`、`codex://` 协议、Python 3.10+、UUID 格式、工作区 `task_log.py` 版本匹配（`SCRIPT_VERSION` / `PROTOCOL_VERSION`）、日志完整性与残留活跃任务。
+- **无歧义退出码 + 结构化错误 JSON**：所有成功与异常均输出标准 JSON（含 `ok`、`error_code`、`retryable`、`script_version`、`protocol_version`），彻底区分项目不匹配、任务不存在、日志损坏、权限不足、接单超时与总超时。
+- **自动适配 Codex 升级 + 免反复弹窗**：Windows 下 `scripts/codex_queue.ps1` 按语义版本号自动探测最新 `OpenAI.Codex` AppX 包（含 `WindowsApps` / `PATH` 回退），命令路径固定，首次点一次 **Always Allow** 后，即便 Codex Desktop 自动升级也无需重新授权。
+- **零权限冲突 + 零 Token 后台等待**：交接目录 `<WORKSPACE>/tmp/handoff/` 位于当前项目工作区内，纯 Python 标准库实现，挂机等待零模型额度消耗。
 
 ---
 
@@ -63,6 +64,23 @@ git clone https://github.com/Haley10032/codex-handoff.git ~/.gemini/config/skill
 将本仓库克隆或复制到 `<你的项目根目录>/.agents/skills/codex-handoff/`。
 
 > 安装完成后，**新开一个 Antigravity 对话**即可自动发现 `codex-handoff` Skill。
+
+---
+
+## 一键环境自检（`doctor.ps1`）
+
+安装完成后（或老项目升级 Skill 后），建议在 Windows PowerShell 运行一次环境诊断：
+
+```powershell
+# 基础环境检查（Codex CLI / queue --resume / codex:// 协议 / Python 3.10+）
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\skills\codex-handoff\scripts\doctor.ps1"
+
+# 指定项目工作区与对话 UUID 做全量检查（含脚本版本校验、目录可写性、日志完整性、活跃任务）
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\skills\codex-handoff\scripts\doctor.ps1" -Workspace "D:\my-project" -Thread <UUID>
+
+# 机器可读 JSON 输出（供 Agent 或脚本集成）
+... -Json
+```
 
 ---
 
@@ -99,19 +117,34 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\co
 
 ---
 
-## 状态机与退出码速查
+## 状态机、退出码与结构化错误码
 
 - **合法状态流转**：`None → requested → received → running (可选) → done → accepted | changes`（活跃状态均可转 `failed` / `cancelled`）。
-- **强约束**：同一项目内存在 `requested` / `received` / `running` 未结束任务时，自动拒绝新登记 `requested`；写入 `done` 时必须提供非空 `--checks`。
-- **`task_log.py wait` 退出码**：
+- **强约束**：同一项目内存在活跃任务时自动拒绝新登记（`ACTIVE_JOB_EXISTS`）；写入 `done` 时必须提供非空 `--checks`（否则报 `MISSING_CHECKS`）；`probe` 同时检查目录可写性与 `progress.jsonl` 日志完整性。
+- **结构化错误示例**：
 
-| 退出码 | 含义 | 推荐动作 |
-|---|---|---|
-| `0` | 任务已 `done` 或 `accepted` | 开始独立代码审查与测试验收 |
-| `1` | 任务已 `failed` / `cancelled` / `changes` | 排查失败原因或派修复单 |
-| `2` | 达到总超时 `--timeout` | 检查 Codex 进度，勿盲目重派 |
-| `3` | 锁/权限/参数校验错误 | 先执行 `probe` 与 `status` 排查 |
-| `4` | 超过 `--ack-timeout` 仍停在 `requested` | 执行 `-WakeOnly` 唤醒线程，切勿重复派单 |
+```json
+{
+  "ok": false,
+  "script_version": "1.1.0",
+  "protocol_version": 1,
+  "error_code": "PROJECT_MISMATCH",
+  "error": "独立脚本已绑定项目 001，收到 002",
+  "retryable": false,
+  "expected": "001",
+  "actual": "002"
+}
+```
+
+- **退出码与 `error_code` 对照表**：
+
+| 退出码 | `error_code` | 含义 | 推荐动作 |
+|---|---|---|---|
+| `0` | —（`ok: true`） | 操作成功 / 任务已 `done` 或 `accepted` | 开始独立代码审查与测试验收 |
+| `1` | `TASK_FAILED` / `TASK_CANCELLED` / `CHANGES_REQUESTED` | 任务失败、取消或要求修改 | 排查原因或派修复单 |
+| `2` | `WAIT_TIMEOUT` | 仅表示已接单后达到 `--timeout` 总超时 | 检查 Codex 进度，勿盲目重派 |
+| `3` | `PROJECT_MISMATCH` / `JOB_NOT_FOUND` / `LOG_CORRUPTED` / `PERMISSION_DENIED` / `INVALID_ARGUMENT` / `INVALID_TRANSITION` / `ACTIVE_JOB_EXISTS` / `MISSING_CHECKS` | 参数错误、项目不匹配、等待不存在任务、日志损坏、权限不足或状态机冲突 | 按 `error_code` 精确排查，绝不与超时混淆 |
+| `4` | `ACK_TIMEOUT` | 仅表示仍停在 `requested` 且超过 `--ack-timeout` | 执行 `-WakeOnly` 唤醒线程，切勿重复派单 |
 
 ---
 
@@ -120,13 +153,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\co
 ```text
 codex-handoff/
 ├── LICENSE                      # MIT 开源许可
-├── README.md                    # 安装与使用说明
+├── README.md                    # 安装、诊断与使用说明
 ├── SKILL.md                     # Antigravity 自动加载的技能指令
 ├── scripts/
 │   ├── codex_queue.ps1          # Windows 自动探测最新 codex.exe 并安全投递的包装脚本（UTF-8 BOM）
-│   └── task_log_template.py     # 纯标准库项目交接日志脚本模板（初始化时复制到项目 tmp/handoff/）
+│   ├── doctor.ps1               # Windows 一键环境与工作区版本自检脚本（UTF-8 BOM）
+│   └── task_log_template.py     # 纯标准库项目交接日志脚本模板（v1.1.0, protocol v1）
 └── tests/
-    └── test_task_log.py         # task_log_template.py 完整单元测试
+    └── test_task_log.py         # task_log_template.py 完整回归单元测试
 ```
 
 运行本地单元测试（无需任何第三方依赖）：

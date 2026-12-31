@@ -16,6 +16,9 @@ import sys
 import tempfile
 import time
 
+SCRIPT_VERSION = "1.1.0"
+PROTOCOL_VERSION = 1
+
 LOCAL_PROJECT = "001"  # Change to your 3-digit project ID when copying to a project.
 LABEL = {
     "requested": "待接单",
@@ -35,6 +38,43 @@ NEXT = {
     "running": {"running", "done", "failed", "cancelled"},
     "done": {"accepted", "changes"},
 }
+TERMINAL_ERROR_CODE = {
+    "failed": "TASK_FAILED",
+    "cancelled": "TASK_CANCELLED",
+    "changes": "CHANGES_REQUESTED",
+}
+
+
+class HandoffError(Exception):
+    def __init__(
+        self,
+        error_code: str,
+        message: str,
+        *,
+        retryable: bool = False,
+        exit_code: int = 3,
+        **extra,
+    ):
+        super().__init__(message)
+        self.error_code = error_code
+        self.message = message
+        self.retryable = retryable
+        self.exit_code = exit_code
+        self.extra = extra
+
+
+class JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str):
+        raise HandoffError("INVALID_ARGUMENT", message, retryable=False, exit_code=3)
+
+
+def with_meta(payload: dict, *, ok: bool = True) -> dict:
+    return {
+        "ok": ok,
+        "script_version": SCRIPT_VERSION,
+        "protocol_version": PROTOCOL_VERSION,
+        **payload,
+    }
 
 
 def checked_path(path: Path) -> bool:
@@ -47,7 +87,7 @@ def checked_path(path: Path) -> bool:
         or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
         or (stat.S_ISREG(info.st_mode) and info.st_nlink != 1)
     ):
-        raise ValueError(f"交接路径包含链接，请核对 {path}")
+        raise HandoffError("INVALID_PATH", f"交接路径包含链接，请核对 {path}", path=str(path))
     return True
 
 
@@ -59,7 +99,7 @@ def workspace_folder(workspace: Path) -> Path:
         or not root.is_dir()
         or root.resolve() != root
     ):
-        raise ValueError("请指定未重定向的本机项目绝对目录")
+        raise HandoffError("INVALID_PATH", "请指定未重定向的本机项目绝对目录", path=str(root))
     folder = root
     for segment in ("tmp", "handoff"):
         folder = folder / segment
@@ -70,8 +110,8 @@ def workspace_folder(workspace: Path) -> Path:
 
 
 def locate(base: Path) -> Path:
-    if workspace_folder(base.parents[1]) != base:
-        raise ValueError("请将 task_log.py 放在 <WORKSPACE>/tmp/handoff/ 目录下")
+    if len(base.parents) < 2 or workspace_folder(base.parents[1]) != base:
+        raise HandoffError("INVALID_PATH", "请将 task_log.py 放在 <WORKSPACE>/tmp/handoff/ 目录下", path=str(base))
     return base
 
 
@@ -91,44 +131,92 @@ def writer(folder: Path):
         yield
 
 
-def probe(folder: Path):
-    with writer(folder):
-        with tempfile.TemporaryFile(dir=folder) as f:
-            f.write(b"ok")
-        if (folder / "progress.jsonl").exists():
-            with (folder / "progress.jsonl").open("ab"):
-                pass
-    return dict(folder=str(folder), project=LOCAL_PROJECT, writable=True)
-
-
-def events(folder: Path, partial: bool = False, project: str | None = None):
+def events(folder: Path, project: str | None = None):
     file = folder / "progress.jsonl"
     if not file.exists():
         return []
     data = file.read_bytes()
     if data and not data.endswith(b"\n"):
-        if not partial:
-            raise ValueError("日志末行不完整，已停止追加。请保留原文件并核查。")
-        data = data[: data.rfind(b"\n") + 1]
+        raise HandoffError(
+            "LOG_CORRUPTED",
+            "日志末行不完整，已停止操作。请保留原文件并核查。",
+            detail="missing_trailing_newline",
+            file=str(file),
+        )
     rows = []
     expected_project = project or LOCAL_PROJECT
     for index, line in enumerate(data.splitlines(), 1):
-        row = json.loads(line)
+        try:
+            row = json.loads(line)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HandoffError(
+                "LOG_CORRUPTED",
+                f"日志第 {index} 行 JSON 损坏：{exc}",
+                line=index,
+                file=str(file),
+            ) from exc
         if (
-            row["project"] != expected_project
-            or row["seq"] != index
-            or row["stage"] not in LABEL
-            or not isinstance(row["job"], str)
+            not isinstance(row, dict)
+            or row.get("project") != expected_project
+            or row.get("seq") != index
+            or row.get("stage") not in LABEL
+            or not isinstance(row.get("job"), str)
         ):
-            raise ValueError(f"日志第 {index} 行项目、序号或状态异常")
+            raise HandoffError(
+                "LOG_CORRUPTED",
+                f"日志第 {index} 行项目、序号或状态异常",
+                line=index,
+                file=str(file),
+            )
         rows.append(row)
     return rows
 
 
+def events_with_grace(folder: Path, project: str, grace_seconds: float = 0.6):
+    deadline = time.monotonic() + grace_seconds
+    while True:
+        try:
+            return events(folder, project=project)
+        except HandoffError as exc:
+            if exc.error_code == "LOG_CORRUPTED" and exc.extra.get("detail") == "missing_trailing_newline":
+                if time.monotonic() < deadline:
+                    time.sleep(0.15)
+                    continue
+            raise
+
+
+def active_jobs_from(rows) -> list[dict]:
+    latest = {e["job"]: e["stage"] for e in rows}
+    return [{"job": job, "stage": stage} for job, stage in latest.items() if stage in ACTIVE]
+
+
+def probe(folder: Path):
+    with writer(folder):
+        with tempfile.TemporaryFile(dir=folder) as f:
+            f.write(b"ok")
+        log_file = folder / "progress.jsonl"
+        if log_file.exists():
+            with log_file.open("ab"):
+                pass
+        rows = events(folder, project=LOCAL_PROJECT)
+    return with_meta(
+        dict(
+            folder=str(folder),
+            project=LOCAL_PROJECT,
+            writable=True,
+            log_ok=True,
+            event_count=len(rows),
+            active_jobs=active_jobs_from(rows),
+        )
+    )
+
+
 def render(folder: Path, rows):
     if not rows:
-        raise ValueError("没有可生成的任务记录")
-    current = next(e["job"] for e in reversed(rows) if e["stage"] == "requested")
+        raise HandoffError("EMPTY_LOG", "没有可生成的任务记录")
+    current = next((e["job"] for e in reversed(rows) if e["stage"] == "requested"), None)
+    if current is None:
+        raise HandoffError("LOG_CORRUPTED", "日志缺少 requested 起始记录")
     task = [e for e in rows if e["job"] == current]
     last = task[-1]
     lines = [
@@ -162,18 +250,30 @@ def render(folder: Path, rows):
 
 def record(folder: Path, job: str, stage: str, text: str, *, project: str, **details):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", job):
-        raise ValueError("任务编号只用字母、数字、短横线和下划线，最多 64 字符")
+        raise HandoffError("INVALID_JOB_ID", "任务编号只用字母、数字、短横线和下划线，最多 64 字符", job=job)
     if not text.strip() or stage not in LABEL:
-        raise ValueError("请填写状态与摘要")
+        raise HandoffError("INVALID_ARGUMENT", "请填写状态与摘要")
     if stage == "done" and not (details.get("checks") or "").strip():
-        raise ValueError("交付时请填写 --checks，未测试时说明原因")
+        raise HandoffError("MISSING_CHECKS", "交付时请填写 --checks，未测试时说明原因", job=job)
     with writer(folder):
         rows = events(folder, project=project)
         latest = {e["job"]: e["stage"] for e in rows}
-        if stage not in NEXT.get(latest.get(job), set()):
-            raise ValueError(f"{job} 当前为 {latest.get(job, '未登记')}，不能追加 {stage}")
-        if stage == "requested" and any(s in ACTIVE for s in latest.values()):
-            raise ValueError("本项目还有未结束的任务，请先核对原任务")
+        current_stage = latest.get(job)
+        if stage not in NEXT.get(current_stage, set()):
+            raise HandoffError(
+                "INVALID_TRANSITION",
+                f"{job} 当前为 {current_stage or '未登记'}，不能追加 {stage}",
+                job=job,
+                current_stage=current_stage or "missing",
+                requested_stage=stage,
+            )
+        active = active_jobs_from(rows)
+        if stage == "requested" and active:
+            raise HandoffError(
+                "ACTIVE_JOB_EXISTS",
+                "本项目还有未结束的任务，请先核对原任务",
+                active_jobs=active,
+            )
         e = dict(
             project=project,
             job=job,
@@ -191,44 +291,78 @@ def record(folder: Path, job: str, stage: str, text: str, *, project: str, **det
             render(folder, rows + [e])
         except OSError:
             e["warning"] = "日志已写入，文档更新失败。关闭占用后用 rebuild 重建，勿重复派单。"
-        return e
+        return with_meta(e)
 
 
 def status(folder: Path, job: str, project: str):
-    rows = [e for e in events(folder, partial=True, project=project) if e["job"] == job]
+    rows = [e for e in events_with_grace(folder, project=project) if e["job"] == job]
     if not rows:
-        return dict(project=project, job=job, stage="missing")
+        return with_meta(dict(project=project, job=job, stage="missing"))
     last = dict(rows[-1])
     if last["stage"] in ("accepted", "changes"):
         last["delivery"] = rows[-2]
-    return last
+    return with_meta(last)
 
 
 def wait(folder: Path, job: str, project: str, timeout: float = 1800, interval: float = 2, ack_timeout: float = 45):
     if not math.isfinite(timeout) or timeout < 0:
-        raise ValueError("等待时间无效")
+        raise HandoffError("INVALID_ARGUMENT", "等待时间无效")
     if not math.isfinite(ack_timeout) or ack_timeout < 0:
-        raise ValueError("接单超时时间无效")
+        raise HandoffError("INVALID_ARGUMENT", "接单超时时间无效")
     start = time.monotonic()
     end = start + timeout
     ack_end = (start + ack_timeout) if ack_timeout > 0 else None
     while True:
         result = status(locate(folder), job, project)
         stage = result["stage"]
+        if stage == "missing":
+            raise HandoffError(
+                "JOB_NOT_FOUND",
+                f"任务 {job} 尚未登记，停止等待。请确认任务编号或先执行 requested。",
+                project=project,
+                job=job,
+                stage="missing",
+            )
         if stage in ("done", "accepted"):
             return result, 0
-        if stage in ("failed", "cancelled", "changes"):
-            return result, 1
+        if stage in TERMINAL_ERROR_CODE:
+            return (
+                dict(
+                    result,
+                    ok=False,
+                    error_code=TERMINAL_ERROR_CODE[stage],
+                    retryable=False,
+                ),
+                1,
+            )
         now = time.monotonic()
         if stage == "requested" and ack_end is not None and now >= ack_end:
-            return dict(
-                result,
-                ack_timed_out=True,
-                hint=f"任务已登记但超过 {int(ack_timeout)} 秒未收到 Codex 接单回执 (received)。请点开或切回 Codex 桌面端对应对话（或打开 codex://threads/<UUID>）触发消费，切勿重复派单。",
-            ), 4
+            return (
+                dict(
+                    result,
+                    ok=False,
+                    error_code="ACK_TIMEOUT",
+                    retryable=True,
+                    ack_timed_out=True,
+                    hint=(
+                        f"任务已登记但超过 {int(ack_timeout)} 秒未收到 Codex 接单回执 (received)。"
+                        "请点开或切回 Codex 桌面端对应对话（或打开 codex://threads/<UUID>）触发消费，切勿重复派单。"
+                    ),
+                ),
+                4,
+            )
         remaining = end - now
         if remaining <= 0:
-            return dict(result, timed_out=True), 2
+            return (
+                dict(
+                    result,
+                    ok=False,
+                    error_code="WAIT_TIMEOUT",
+                    retryable=True,
+                    timed_out=True,
+                ),
+                2,
+            )
         sleep_for = min(interval, remaining)
         if stage == "requested" and ack_end is not None:
             sleep_for = min(sleep_for, max(0.05, ack_end - now))
@@ -237,7 +371,7 @@ def wait(folder: Path, job: str, project: str, timeout: float = 1800, interval: 
 
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
-    p = argparse.ArgumentParser(description=__doc__)
+    p = JsonArgumentParser(description=__doc__)
     p.add_argument("project", type=int)
     p.add_argument("job")
     p.add_argument("action", choices=[*LABEL, "status", "wait", "rebuild", "probe"])
@@ -246,15 +380,23 @@ def main():
         p.add_argument("--" + field)
     p.add_argument("--timeout", type=float, default=1800)
     p.add_argument("--ack-timeout", type=float, default=45)
-    a = p.parse_args()
-    if a.project < 1:
-        p.error("项目编号必须为正整数")
-    project = f"{a.project:03d}"
-    if project != LOCAL_PROJECT:
-        p.error(f"独立脚本已绑定项目 {LOCAL_PROJECT}，收到 {project}")
+
     base = Path(__file__).resolve().parent
     code = 0
+    job_arg = ""
     try:
+        a = p.parse_args()
+        job_arg = a.job
+        if a.project < 1:
+            raise HandoffError("INVALID_ARGUMENT", "项目编号必须为正整数")
+        project = f"{a.project:03d}"
+        if project != LOCAL_PROJECT:
+            raise HandoffError(
+                "PROJECT_MISMATCH",
+                f"独立脚本已绑定项目 {LOCAL_PROJECT}，收到 {project}",
+                expected=LOCAL_PROJECT,
+                actual=project,
+            )
         folder = locate(base)
         if a.action == "wait":
             result, code = wait(folder, a.job, project, a.timeout, ack_timeout=a.ack_timeout)
@@ -265,7 +407,7 @@ def main():
         elif a.action == "rebuild":
             with writer(folder):
                 render(folder, events(folder, project=project))
-            result = dict(file=str(folder / "HANDOFF.md"))
+            result = with_meta(dict(file=str(folder / "HANDOFF.md")))
         else:
             result = record(
                 folder,
@@ -277,17 +419,39 @@ def main():
                 checks=a.checks,
                 risks=a.risks,
             )
-    except PermissionError as exc:
-        result, code = (
+    except HandoffError as exc:
+        result = with_meta(
             dict(
-                error="交接目录权限不足或文件正被占用，请在目标对话执行 probe。不要删除锁或重复派单。",
-                path=str(exc.filename or base),
-                job=a.job,
+                error_code=exc.error_code,
+                error=exc.message,
+                retryable=exc.retryable,
+                **exc.extra,
             ),
-            3,
+            ok=False,
         )
+        code = exc.exit_code
+    except PermissionError as exc:
+        result = with_meta(
+            dict(
+                error_code="PERMISSION_DENIED",
+                error="交接目录权限不足或文件正被占用，请在目标对话执行 probe。不要删除锁或重复派单。",
+                retryable=True,
+                path=str(exc.filename or base),
+                job=job_arg,
+            ),
+            ok=False,
+        )
+        code = 3
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        result, code = {"error": str(exc)}, 3
+        result = with_meta(
+            dict(
+                error_code="INTERNAL_ERROR",
+                error=str(exc),
+                retryable=False,
+            ),
+            ok=False,
+        )
+        code = 3
     print(json.dumps(result, ensure_ascii=False))
     return code
 
