@@ -8,7 +8,14 @@
 
 > **Can't make sense of what Codex is saying? Let Antigravity explain it clearly — and independently double-check all of Codex's work for you!**
 
-Let **Antigravity** handle planning, task specs, plain-language explanations, and independent code/test verification while **Codex Desktop** edits code and runs self-tests — all while you **watch Codex work live in Codex Desktop** with zero Active Writer lock conflicts, one-sentence thread binding, automatic Windows Codex version discovery, silent background wakeups, and zero-token waiting.
+- ✓ **Reuse existing Codex Desktop conversations** — dispatch via `codex queue --resume` with zero Active Writer lock conflicts
+- ✓ **No persistent MCP server required** — pure stdlib Python + PowerShell, 1-minute `git clone` install
+- ✓ **Local, persistent task history** — workspace-local `progress.jsonl` + auto-rendered `HANDOFF.md`
+- ✓ **Independent verification and bounded rework** — both `done` and `accepted` require `--checks`, with automatic pause after 2 rework attempts
+- ✓ **Resume supervision across sessions** — one-command `resume` restores project state and bound `thread_id`
+- ✓ **No model calls while the local waiter is idle** — zero-token background `wait` with `stat()` change caching
+
+Let **Antigravity** handle planning, task specs, plain-language explanations, and independent code/test verification while **Codex Desktop** edits code and runs self-tests — all while you **watch Codex work live in Codex Desktop**.
 
 ---
 
